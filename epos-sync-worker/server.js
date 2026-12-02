@@ -5,6 +5,7 @@ const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { createSessionStore } = require('./session-store');
 
 function numberOrDefault(value, fallback = 0) {
   if (value === null || value === undefined || value === '') return fallback;
@@ -27,7 +28,14 @@ const PEAK_START_HOUR = parseInt(process.env.PEAK_START_HOUR || '11', 10); // 11
 const PEAK_END_HOUR = parseInt(process.env.PEAK_END_HOUR || '15', 10);     // 3 PM
 const PEAK_INTERVAL_MINUTES = parseInt(process.env.PEAK_INTERVAL_MINUTES || '5', 10);
 const OFFPEAK_INTERVAL_MINUTES = parseInt(process.env.OFFPEAK_INTERVAL_MINUTES || '15', 10);
-const STORAGE_STATE_PATH = path.join(__dirname, 'storageState.json');
+const sessionStore = createSessionStore({
+  file: path.join(__dirname, 'storageState.json'),
+  username: EPOS_USERNAME,
+  bucket: process.env.EPOS_SESSION_BUCKET,
+  encryptionKey: process.env.EPOS_SESSION_KEY,
+  projectUrl: process.env.SUPABASE_URL,
+  serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY
+});
 const TARGET_URL = 'https://reporting.eposnowhq.com/transactions';
 
 // Loyverse POS Configuration (Green Juice Bar)
@@ -78,8 +86,7 @@ const appState = {
   lastSyncResult: null,
   isAuthenticated: false,
   consecutiveFailures: 0,
-  last2FAPromptTime: 0,
-  consecutive2FAFailures: 0,
+  autoLoginRetryAfter: 0,
   telegramOffset: 0,
   activeSyncProgress: {
     isSyncing: false,
@@ -259,17 +266,17 @@ async function supabaseServerFetchAll(path, options = {}) {
 
 // Instant reset endpoint if sync ever gets stuck
 app.get('/sync-reset', requireAuthorizedManager, async (req, res) => {
-  appState.isSyncing = false;
-  appState.isLoggingIn = false;
-  appState.activeSyncProgress = null;
+  if (resettingBrowser) return res.status(409).json({ status: 'in_progress' });
+  resettingBrowser = true;
   try {
-    if (appState.context) {
-      await appState.context.close().catch(() => {});
-      appState.context = null;
-      appState.activePage = null;
-    }
-  } catch (e) {
-    console.warn('Notice during sync-reset context close:', e.message);
+    const page = await pageOpening?.catch(() => null);
+    const context = appState.context || page?.context();
+    appState.pending2FACode?.reject(new Error('Login cancelled by sync reset.'));
+    if (context) await context.close();
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  } finally {
+    resettingBrowser = false;
   }
   res.json({ status: 'ok', message: 'Sync state reset successfully' });
 });
@@ -345,6 +352,7 @@ app.get('/debug/dom-inspect', requireAuthorizedManager, async (req, res) => {
 
 // Live debug trigger login endpoint
 app.get('/debug/login', requireAuthorizedManager, async (req, res) => {
+  if (appState.isSyncing || filteringReport || resettingBrowser) return res.status(409).json({ error: 'Browser is busy.' });
   try {
     const page = await ensureLoggedIn(false, false);
     res.json({ success: true, url: page.url(), authenticated: appState.isAuthenticated });
@@ -355,6 +363,8 @@ app.get('/debug/login', requireAuthorizedManager, async (req, res) => {
 
 // Live debug apply-filter endpoint
 app.get('/debug/apply-filter', requireAuthorizedManager, async (req, res) => {
+  if (appState.isSyncing || filteringReport || resettingBrowser) return res.status(409).json({ error: 'Browser is busy.' });
+  filteringReport = true;
   try {
     const notify = req.query.notify === 'true' || req.query.notify === '1';
     const page = await ensureLoggedIn(false, false);
@@ -377,6 +387,8 @@ app.get('/debug/apply-filter', requireAuthorizedManager, async (req, res) => {
     res.json({ success: true, from, to, url: page.url(), scrapeResult, preview: text.slice(0, 1500) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  } finally {
+    filteringReport = false;
   }
 });
 
@@ -386,13 +398,7 @@ app.get(['/', '/health'], async (req, res) => {
   const isOperating = (hour >= OPERATING_START_HOUR && hour < OPERATING_END_HOUR) || (hour === OPERATING_END_HOUR && minute === 0);
   const isPeak = (hour >= PEAK_START_HOUR && hour < PEAK_END_HOUR);
 
-  let pageInfo = { url: 'none', title: 'none' };
-  try {
-    if (appState.activePage) {
-      pageInfo.url = appState.activePage.url();
-      pageInfo.title = await appState.activePage.title().catch(() => '');
-    }
-  } catch (_) {}
+  const pageInfo = { url: appState.activePage?.url().split(/[?#]/)[0] || 'none', title: appState.pageTitle || 'none' };
 
   res.json({
     status: 'ok',
@@ -1054,7 +1060,7 @@ app.all('/sync', requireAuthorizedManager, async (req, res) => {
   const to = req.query.to || null;
   try { if (from || to) validateSyncRange(from, to); }
   catch (err) { return res.status(400).json({ status: 'error', message: err.message }); }
-  if (appState.isSyncing) return res.status(409).json({ status: 'in_progress', message: 'A sync is already running. Wait before starting another range.' });
+  if (appState.isSyncing || resettingBrowser || filteringReport) return res.status(409).json({ status: 'in_progress', message: 'A sync is already running. Wait before starting another range.' });
 
   if (shouldWait) {
     try {
@@ -1334,6 +1340,7 @@ async function sendTelegramMessage(text, parseMode = 'Markdown') {
   try {
     const res = await fetch(url, {
       method: 'POST',
+      signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: TELEGRAM_CHAT_ID,
@@ -1347,6 +1354,7 @@ async function sendTelegramMessage(text, parseMode = 'Markdown') {
       const plainText = text.replace(/[*_`\[\]]/g, '');
       const retryRes = await fetch(url, {
         method: 'POST',
+        signal: AbortSignal.timeout(10000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: TELEGRAM_CHAT_ID,
@@ -1372,6 +1380,7 @@ async function sendTelegramPhoto(photoBuffer, caption = '') {
 
     const res = await fetch(url, {
       method: 'POST',
+      signal: AbortSignal.timeout(10000),
       body: formData
     });
     const data = await res.json();
@@ -1394,7 +1403,8 @@ async function pollTelegram() {
   if (!TELEGRAM_BOT_TOKEN) return;
   const pollUrl = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?offset=${appState.telegramOffset}&timeout=25`;
   try {
-    const res = await fetch(pollUrl);
+    const res = await fetch(pollUrl, { signal: AbortSignal.timeout(35000) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     if (data.ok && Array.isArray(data.result)) {
       for (const update of data.result) {
@@ -1409,16 +1419,12 @@ async function pollTelegram() {
           continue;
         }
 
-        console.log(`Telegram command received: "${text}"`);
-
         // Check if 2FA is pending and user entered 4-8 digits
         const cleanDigits = text.replace(/\s+/g, '');
         if (/^\d{4,8}$/.test(cleanDigits)) {
           if (appState.pending2FACode) {
-            console.log(`Received 2FA code from user: ${cleanDigits}`);
             appState.pending2FACode.resolve(cleanDigits);
-            appState.pending2FACode = null;
-            await sendTelegramMessage(`👍 Code received (${cleanDigits})! Submitting to Epos Now...`);
+            await sendTelegramMessage('Code received. Submitting to Epos Now.');
             continue;
           } else {
             await sendTelegramMessage(
@@ -1453,8 +1459,7 @@ async function pollTelegram() {
           );
         } else if (cmd === '/resume') {
           appState.isPaused = false;
-          appState.last2FAPromptTime = 0;
-          appState.consecutive2FAFailures = 0;
+          appState.autoLoginRetryAfter = 0;
           await sendTelegramMessage(`▶️ *Sync & Auto-Login RESUMED*\n\nAutomatic schedule is active.`);
         } else if (cmd === '/status') {
           const { hour, minute, formatted } = getLocalTimeParts();
@@ -1490,11 +1495,10 @@ async function pollTelegram() {
             await sendTelegramMessage(`❌ Sync failed: ${e.message}`);
           });
         } else if (cmd === '/login') {
-          if (appState.isLoggingIn) {
-            await sendTelegramMessage('⏳ Login is already in progress. Please wait a moment...');
+          if (appState.isLoggingIn || appState.isSyncing || filteringReport || resettingBrowser) {
+            await sendTelegramMessage('A login or sync is in progress. Use /status to check it.');
           } else {
-            await sendTelegramMessage('🔐 Initiating fresh login flow...');
-            appState.last2FAPromptTime = 0; // reset cooldown for manual request
+            sendTelegramMessage('🔐 Initiating fresh login flow...').catch(console.error);
             ensureLoggedIn(true, true).catch(async (e) => {
               const stackTop = e.stack ? e.stack.split('\n')[1].trim() : '';
               await sendTelegramMessage(`❌ Login error: ${e.message}\n${stackTop}`);
@@ -1540,7 +1544,7 @@ async function pollTelegram() {
       }
     }
   } catch (err) {
-    // Network hiccup during poll
+    console.warn('[Telegram] Poll interrupted:', err.message);
   } finally {
     setTimeout(pollTelegram, 2000);
   }
@@ -1549,419 +1553,242 @@ async function pollTelegram() {
 // ----------------------------------------------------
 // Playwright Browser & Session Management
 // ----------------------------------------------------
-async function getBrowserContext() {
-  if (!appState.browser) {
-    console.log('Launching Playwright Chromium browser...');
-    appState.browser = await chromium.launch({
+let pageOpening = null;
+let loginPromise = null;
+let heartbeatPromise = null;
+let resettingBrowser = false;
+let filteringReport = false;
+
+async function openWorkerPage() {
+  let browser = appState.browser;
+  if (!browser?.isConnected()) {
+    browser = await chromium.launch({
       headless: true,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--no-first-run',
-        '--no-zygote'
-      ]
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run', '--no-zygote']
     });
-    console.log('Browser launched successfully.');
-  }
-
-  if (!appState.context) {
-    const contextOptions = {
-      viewport: { width: 1280, height: 800 },
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-    };
-
-    if (fs.existsSync(STORAGE_STATE_PATH)) {
-      try {
-        contextOptions.storageState = STORAGE_STATE_PATH;
-        console.log('Loaded existing session state from storageState.json');
-      } catch (err) {
-        console.error('Failed to load storageState:', err.message);
+    appState.browser = browser;
+    browser.once('disconnected', () => {
+      if (appState.browser === browser) {
+        appState.browser = null;
+        appState.context = null;
+        appState.pending2FACode?.reject(new Error('Browser disconnected during verification.'));
+        appState.activePage = null;
+        appState.isAuthenticated = false;
+        appState.pageTitle = null;
       }
-    }
-
-    appState.context = await appState.browser.newContext(contextOptions);
+    });
   }
-
-  return appState.context;
+  let context = appState.context;
+  if (!context) {
+    const options = { viewport: { width: 1280, height: 800 }, timezoneId: TIMEZONE };
+    const storageState = await sessionStore.load();
+    try {
+      context = await browser.newContext({ ...options, storageState });
+    } catch (err) {
+      if (!storageState || !browser.isConnected()) throw err;
+      console.warn('[Session] Could not restore browser state. Starting a new session.');
+      context = await browser.newContext(options);
+    }
+    appState.context = context;
+    context.once('close', () => {
+      if (appState.context !== context) return;
+      appState.pending2FACode?.reject(new Error('Browser context closed during verification.'));
+      appState.context = null;
+      appState.activePage = null;
+      appState.isAuthenticated = false;
+      appState.pageTitle = null;
+    });
+  }
+  const page = await context.newPage();
+  appState.activePage = page;
+  function forgetPage() {
+    if (appState.activePage !== page) return;
+    appState.activePage = null;
+    appState.isAuthenticated = false;
+    appState.pageTitle = null;
+    appState.pending2FACode?.reject(new Error('Browser page closed during verification.'));
+  }
+  page.once('close', forgetPage);
+  page.once('crash', () => {
+    forgetPage();
+    page.close().catch(() => {});
+  });
+  return page;
 }
 
 async function getActivePage() {
-  const context = await getBrowserContext();
-  const pages = context.pages();
-  if (pages.length > 0) {
-    appState.activePage = pages[0];
-  } else {
-    appState.activePage = await context.newPage();
-  }
-  return appState.activePage;
+  if (resettingBrowser) throw new Error('Browser reset in progress.');
+  if (appState.browser?.isConnected() && appState.activePage && !appState.activePage.isClosed()) return appState.activePage;
+  if (!pageOpening) pageOpening = openWorkerPage().finally(() => { pageOpening = null; });
+  return pageOpening;
 }
 
-// Wait for user to send 6-digit SMS code via Telegram
 function waitFor2FACode(timeoutMs = 300000) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    function finish(callback, value) {
+      clearTimeout(timer);
       appState.pending2FACode = null;
-      reject(new Error('Timed out waiting for 2FA code from Telegram (5 minutes expired)'));
-    }, timeoutMs);
-
+      callback(value);
+    }
+    const timer = setTimeout(() => finish(reject, new Error('Timed out waiting for 2FA code from Telegram (5 minutes expired)')), timeoutMs);
     appState.pending2FACode = {
-      resolve: (code) => {
-        clearTimeout(timer);
-        resolve(code);
-      },
-      reject: (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
+      resolve: code => finish(resolve, code),
+      reject: err => finish(reject, err)
     };
   });
 }
 
-// Ensure user is logged in
-async function ensureLoggedIn(force = false, isManual = false) {
-  if (appState.isPaused && !isManual) {
-    throw new Error('Sync worker is currently paused by user command (/pause). Type /resume to enable.');
-  }
+const REPORT_SELECTOR = '.MuiDataGrid-root, button[aria-label="Filters"], #period, .MuiTablePagination-root';
+const USER_SELECTOR = '#username:visible, input[name="username"]:visible, input[type="email"]:visible';
+const SSO_URL = 'https://www.eposnowhq.com/sso/Auth/SignIn';
 
-  if (appState.isLoggingIn) return await getActivePage();
+// This predicate runs in the page and is re-evaluated through SSO redirects.
+function detectLoginScreen({ phase, reportSelector }) {
+  const visible = selector => Array.from(document.querySelectorAll(selector)).some(el => el.getClientRects().length);
+  const { hostname, pathname, protocol } = location;
+  if (protocol !== 'https:' || !(hostname === 'eposnowhq.com' || hostname.endsWith('.eposnowhq.com'))) return false;
+  if (hostname === 'login.eposnowhq.com' && /^\/error\/?$/i.test(pathname)) return 'sso-error';
+  if (hostname === 'reporting.eposnowhq.com' && /^\/transactions\/?$/i.test(pathname) && visible(reportSelector)) return 'report';
+  if (hostname === 'organisations.eposnowhq.com' || /^\/dashboard\b/i.test(pathname)) return 'dashboard';
+  const text = document.body?.innerText || '';
+  if (/invalid username or password|incorrect username or password|check your details|invalid login|we could not find your account/i.test(text)) return 'credentials-rejected';
+  if (/invalid code|incorrect code|code (?:has )?expired|too many attempts/i.test(text)) return 'code-rejected';
+  if (phase === 'initial' && visible('input[type="password"]') &&
+      visible('#username, input[name="username"], input[type="email"]')) return 'credentials';
+  if (phase !== 'after-code' && (/twofactor|verification|challenge|2fa/i.test(pathname) ||
+      /verification code|security code|enter code|sent a code|text message|\bsms\b/i.test(text) ||
+      visible('input[autocomplete="one-time-code"]'))) return 'challenge';
+  if (phase === 'initial' && visible('#username, input[name="username"], input[type="email"]')) return 'credentials';
+  return false;
+}
 
-  // If called automatically by background cron, enforce a 30-minute cooldown on 2FA prompts
-  const now = Date.now();
-  const cooldownMs = 30 * 60 * 1000; // 30 minutes cooldown
-  if (!isManual && (now - appState.last2FAPromptTime < cooldownMs)) {
-    const remainingMin = Math.ceil((cooldownMs - (now - appState.last2FAPromptTime)) / 60000);
-    console.log(`[ensureLoggedIn] Auto-login skipped: 2FA prompt in cooldown (${remainingMin}m remaining). Use /login in Telegram to log in.`);
-    throw new Error(`Auto-login paused due to recent 2FA prompt (${remainingMin}m cooldown). Type /login in Telegram to log in.`);
-  }
-
-  appState.isLoggingIn = true;
-
+async function waitForLoginScreen(page, phase) {
+  let handle;
   try {
+    handle = await page.waitForFunction(detectLoginScreen, { phase, reportSelector: REPORT_SELECTOR }, { timeout: 35000 });
+  } catch (err) {
+    if (err.name === 'TimeoutError') throw new Error('Timed out waiting for an Epos login form, verification challenge or transactions report (' + phase + ').');
+    throw err;
+  }
+  try { return await handle.jsonValue(); }
+  finally { await handle.dispose(); }
+}
+
+async function openReport(page) {
+  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  return waitForLoginScreen(page, 'initial');
+}
+
+async function ensureLoggedIn(force = false, isManual = false) {
+  if (appState.isPaused && !isManual) throw new Error('Sync worker is paused. Type /resume to enable.');
+  if (!loginPromise) {
+    appState.isLoggingIn = true;
+    loginPromise = loginToReport(force, isManual).finally(() => {
+      loginPromise = null;
+      appState.isLoggingIn = false;
+    });
+  }
+  return loginPromise;
+}
+
+async function loginToReport(force, isManual) {
+  try {
+    await heartbeatPromise;
     const page = await getActivePage();
-
-    console.log(`Checking session on ${TARGET_URL}...`);
-
-    let isSessionValid = false;
-
-    if (!force) {
-      // Navigate to target report and wait for network/DOM to settle
-      await page.goto(TARGET_URL, { waitUntil: 'load', timeout: 45000 });
-      await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
-
-      // Race between authenticated report elements and unauthenticated login elements
-      try {
-        const checkResult = await Promise.race([
-          page.waitForSelector('.MuiDataGrid-root, button[aria-label="Filters"], #period, .MuiTablePagination-root', { timeout: 25000 }).then(() => 'logged_in'),
-          page.waitForSelector('#username, input[name="username"], input[type="email"]', { timeout: 25000 }).then(() => 'login_required'),
-          page.waitForURL(url => url.hostname.includes('login.eposnowhq.com') || url.pathname.includes('login') || url.hostname.includes('onboarding-oauth'), { timeout: 25000 }).then(() => 'login_required')
-        ]);
-        if (checkResult === 'logged_in') {
-          isSessionValid = true;
-        }
-      } catch (_) {
-        const curUrl = page.url().toLowerCase();
-        if (curUrl.includes('organisations.eposnowhq.com') || curUrl.includes('dashboard')) {
-          console.log('[ensureLoggedIn] Page is on organisations dashboard. Navigating directly to reporting TARGET_URL...');
-          await page.goto(TARGET_URL, { waitUntil: 'load', timeout: 45000 }).catch(() => {});
-          const hasGridNow = (await page.locator('.MuiDataGrid-root, button[aria-label="Filters"], #period').count()) > 0;
-          if (hasGridNow || (!page.url().includes('login') && !page.url().includes('onboarding-oauth'))) {
-            isSessionValid = true;
-          }
-        } else {
-          const hasInputs = (await page.locator('#username, input[name="username"], input[type="password"]').count()) > 0;
-          const hasGrid = (await page.locator('.MuiDataGrid-root, button[aria-label="Filters"], #period').count()) > 0;
-          if (!curUrl.includes('login') && !curUrl.includes('onboarding-oauth') && !hasInputs && hasGrid) {
-            isSessionValid = true;
-          }
-        }
-      }
-    }
-
-    if (isSessionValid && !force) {
-      console.log('Already logged in to Epos Now.');
-      appState.isAuthenticated = true;
-      appState.consecutive2FAFailures = 0;
-      return page;
-    }
-
-    console.log('Login required. Checking credentials...');
-    if (!EPOS_USERNAME || !EPOS_PASSWORD) {
-      const missing = [];
-      if (!EPOS_USERNAME) missing.push('EPOS_USERNAME');
-      if (!EPOS_PASSWORD) missing.push('EPOS_PASSWORD');
-      const msg = `❌ Missing configuration in Render environment variables: ${missing.join(', ')}! Please configure in Render Dashboard -> Environment.`;
-      await sendTelegramMessage(msg);
-      throw new Error(msg);
-    }
-
-    // If not already on login page, navigate via clean SSO sign-in redirect
-    const curUrl = page.url().toLowerCase();
-    const hasLoginInputs = (await page.locator('#username, input[name="username"], input[type="email"]').count()) > 0;
-    if (!curUrl.includes('login.eposnowhq.com') || !hasLoginInputs) {
-      console.log('Navigating to Epos Now sign-in portal...');
-      await page.goto('https://www.eposnowhq.com/sso/Auth/SignIn', { waitUntil: 'load', timeout: 45000 });
-      await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-    }
-
-    // Check if SSO bounced back to an already-authenticated session
-    const postSsoUrl = page.url().toLowerCase();
-    const hasSsoLoginInputs = (await page.locator('#username, input[name="username"], input[type="email"]').count()) > 0;
-    if (!hasSsoLoginInputs && (postSsoUrl.includes('organisations.eposnowhq.com') || postSsoUrl.includes('reporting.eposnowhq.com') || postSsoUrl.includes('dashboard'))) {
-      console.log('[ensureLoggedIn] SSO session is already active (redirected to dashboard). Navigating to TARGET_URL...');
-      await page.goto(TARGET_URL, { waitUntil: 'load', timeout: 45000 }).catch(() => {});
-      const hasGridNow = (await page.locator('.MuiDataGrid-root, button[aria-label="Filters"], #period').count()) > 0;
-      if (hasGridNow || !page.url().includes('login')) {
-        appState.isAuthenticated = true;
-        appState.consecutive2FAFailures = 0;
-        return page;
-      }
-    }
-
-    // Target inputs on https://login.eposnowhq.com using safe locators
-    const userField = page.locator('#username, input[name="username"], input[type="email"]').first();
-    await userField.waitFor({ state: 'visible', timeout: 25000 });
-    await userField.click();
-    await userField.fill('');
-    await userField.fill(EPOS_USERNAME);
-
-    const passField = page.locator('#password, input[name="password"], input[type="password"]').first();
-    await passField.waitFor({ state: 'visible', timeout: 15000 });
-    await passField.click();
-    await passField.fill('');
-    await passField.fill(EPOS_PASSWORD);
-
-    // Submit form
-    const submitBtn = page.locator('button[type="submit"], .submission-form__btn, input[type="submit"]').first();
-    await submitBtn.click();
-
-    // Give page time to settle after submission and redirect
-    await page.waitForTimeout(3000);
-    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-
-    // Safely retrieve URL and text
-    let afterUrl = page.url();
-    let pageText = await page.innerText('body').catch(() => '');
-    console.log(`URL after submission: ${afterUrl}`);
-
-    // Check for login error (e.g. invalid username or password)
-    const hasCredError = /invalid username or password|incorrect username or password|check your details|invalid login|we could not find your account/i.test(pageText);
-    if (hasCredError) {
-      const authErr = '❌ Epos Now rejected credentials (Invalid username or password). Please double check EPOS_USERNAME and EPOS_PASSWORD in Render.';
-      await sendTelegramMessage(authErr);
-      throw new Error(authErr);
-    }
-
-    // Detect 2FA SMS challenge
-    const is2FA = /twofactor|verification|challenge|2fa/i.test(afterUrl) ||
-      /verification code|security code|enter code|sent a code|text message|\bsms\b/i.test(pageText);
-
-    if (is2FA) {
-      console.log('2FA Challenge detected on screen!');
-      appState.last2FAPromptTime = Date.now();
-
-      // Check if there is an explicit button to send the SMS
-      try {
-        const sendSmsTrigger = page.locator('button:has-text("Send SMS"), button:has-text("Send code"), a:has-text("Send SMS"), a:has-text("Send code"), button:has-text("Text me")');
-        if (await sendSmsTrigger.count() > 0) {
-          console.log('Triggering SMS delivery button...');
-          await sendSmsTrigger.first().click();
-          await page.waitForTimeout(2000);
-        }
-      } catch (_) {}
-
-      // Extract instructions text from the 2FA screen
-      let screenSummary = '';
-      try {
-        const raw = await page.innerText('main, form, body');
-        const lines = raw.split('\n')
-          .map(l => l.trim())
-          .filter(l => l.length > 5 && !l.toLowerCase().includes('copyright') && !l.toLowerCase().includes('terms') && !l.toLowerCase().includes('privacy'));
-        screenSummary = lines.slice(0, 4).join('\n');
-      } catch (_) {}
-
-      // Take screenshot of 2FA screen and send to user
-      try {
-        await page.waitForTimeout(500);
-        const buf = await page.screenshot();
-        await sendTelegramPhoto(buf, '📱 2FA Verification Screen');
-      } catch (_) {}
-
-      await sendTelegramMessage(
-        `📱 *Epos Now 2FA Code Required*\n\n` +
-        (screenSummary ? `*Screen says:*\n_${screenSummary}_\n\n` : '') +
-        `➡️ *Reply directly with your 6-digit code* within 5 minutes.\n\n` +
-        `💡 Type */pause* to stop automatic requests if you are busy.\n` +
-        `💡 Type */screentext* to view full screen text, or */click Resend* if needed.`
-      );
-
-      // Wait for user code from Telegram
-      const code = await waitFor2FACode(300000);
-      await sendTelegramMessage(`👍 Received code ${code}. Submitting to Epos Now...`);
-
-      // 1. Detect multi-box single digit inputs (filter to text/number/tel to avoid checkboxes)
-      const digitInputs = page.locator('form input[type="text"]:visible, form input[type="tel"]:visible, form input[type="number"]:visible, main input[type="text"]:visible, main input[type="tel"]:visible, main input[type="number"]:visible, input[maxlength="1"]:visible');
-      const inputCount = await digitInputs.count();
-      let filled = false;
-
-      if (inputCount >= 6) {
-        console.log(`Found ${inputCount} visible digit inputs on 2FA screen. Attempting multi-box fill...`);
-        try {
-          for (let i = 0; i < Math.min(code.length, inputCount); i++) {
-            await digitInputs.nth(i).click().catch(() => {});
-            await digitInputs.nth(i).fill(code[i]);
-            await page.waitForTimeout(60);
-          }
-          filled = true;
-        } catch (multiErr) {
-          console.warn('Multi-box fill failed, trying single input fallback:', multiErr.message);
-        }
-      }
-
-      // 2. Single code input fallback
-      if (!filled) {
-        const codeInput = page.locator('input[name*="code" i], input[id*="code" i], input[autocomplete*="one-time-code" i], input[type="tel"]:visible, input[type="number"]:visible, input[type="text"]:visible').first();
-        if (await codeInput.count() > 0) {
-          await codeInput.click().catch(() => {});
-          await codeInput.fill('');
-          await codeInput.fill(code);
-          filled = true;
-        }
-      }
-
-      // 3. Fallback: keyboard typing
-      if (!filled) {
-        await page.keyboard.type(code, { delay: 80 });
-      }
-
-      // Check "Remember this device" if present
-      try {
-        const trustDevice = page.locator('input[type="checkbox"], input[id*="remember" i], input[id*="trust" i]');
-        if (await trustDevice.count().catch(() => 0) > 0) {
-          await trustDevice.first().check().catch(() => {});
-        }
-      } catch (_) {}
-
-      // Submit 2FA code: Click verify button or press Enter
-      try {
-        const verifyBtn = page.locator('button[type="submit"], input[type="submit"], button:has-text("Verify"), button:has-text("Submit"), button:has-text("Continue"), button:has-text("Log in"), button:has-text("Next")').first();
-        if ((await verifyBtn.count().catch(() => 0)) > 0) {
-          await verifyBtn.click().catch(() => {});
-        } else {
-          await page.keyboard.press('Enter').catch(() => {});
-        }
-      } catch (submitErr) {
-        console.log('Notice during 2FA submit trigger:', submitErr.message);
-      }
-
-      // Wait for navigation and network to settle across OAuth redirects
-      let after2faUrl = '';
-      let after2faText = '';
-      for (let attempt = 0; attempt < 12; attempt++) {
-        await page.waitForTimeout(2000);
-        after2faUrl = page.url();
-        after2faText = await page.innerText('body').catch(() => '');
-
-        const isStillLogin = after2faUrl.toLowerCase().includes('twofactor') ||
-          after2faUrl.toLowerCase().includes('verification') ||
-          after2faUrl.toLowerCase().includes('challenge') ||
-          after2faUrl.toLowerCase().includes('login');
-
-        // Once navigated away from login/challenge screens, break cleanly
-        if (!isStillLogin) {
-          break;
-        }
-        // If an explicit error appeared on the 2FA screen
-        if (/invalid code|incorrect code|expired|too many attempts/i.test(after2faText)) {
-          break;
-        }
-      }
-
-      const isStill2FAOrLogin = after2faUrl.toLowerCase().includes('twofactor') ||
-        after2faUrl.toLowerCase().includes('verification') ||
-        after2faUrl.toLowerCase().includes('challenge') ||
-        after2faUrl.toLowerCase().includes('login') ||
-        /invalid code|incorrect code|expired|too many attempts/i.test(after2faText);
-
-      if (isStill2FAOrLogin) {
-        appState.consecutive2FAFailures++;
-        appState.isAuthenticated = false;
-
-        let reason = 'Epos Now rejected the code or remained on the verification screen.';
-        if (after2faText.toLowerCase().includes('invalid') || after2faText.toLowerCase().includes('incorrect')) {
-          reason = 'Epos Now: "Invalid or incorrect verification code".';
-        } else if (after2faText.toLowerCase().includes('expired')) {
-          reason = 'Epos Now: "Verification code has expired".';
-        } else if (after2faText.toLowerCase().includes('too many')) {
-          reason = 'Epos Now: "Too many attempts. Account may be temporarily locked".';
-        }
-
-        try {
-          const failBuf = await page.screenshot();
-          await sendTelegramPhoto(failBuf, `❌ 2FA Failed: ${reason.slice(0, 100)}`);
-        } catch (_) {}
-
-        await sendTelegramMessage(
-          `❌ *Epos Now Login Failed*\n\n` +
-          `• *Reason*: ${reason}\n` +
-          `• *Page URL*: \`${after2faUrl}\`\n\n` +
-          `⏸️ *Auto-login paused for 30 minutes* to avoid repeated SMS messages.\n` +
-          `When you are ready, type */login* in Telegram to try again.`
-        );
-
-        throw new Error(reason);
-      }
+    let screen;
+    if (force) {
+      await page.goto(SSO_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      screen = await waitForLoginScreen(page, 'initial');
     } else {
-      // Non-2FA login check: confirm we navigated away from login screen
-      const finalUrl = page.url();
-      const finalInputs = await page.locator('#username, input[name="username"]').count();
-      if (finalUrl.toLowerCase().includes('login') || finalInputs > 0) {
-        const failReason = 'Epos Now form submitted but remained on login screen. Check credentials or authentication challenge.';
-        try {
-          const failBuf = await page.screenshot();
-          await sendTelegramPhoto(failBuf, `❌ Login Stalled on Login Screen`);
-        } catch (_) {}
-        throw new Error(failReason);
+      screen = await openReport(page);
+    }
+    if (screen === 'dashboard') screen = await openReport(page);
+
+    if (screen !== 'report') {
+      appState.isAuthenticated = false;
+      const remaining = appState.autoLoginRetryAfter - Date.now();
+      if (!isManual && remaining > 0) {
+        const err = new Error(`Waiting ${Math.ceil(remaining / 60000)}m before another automatic login attempt.`);
+        err.code = 'EPOS_LOGIN_COOLDOWN';
+        throw err;
       }
     }
+    if (screen === 'sso-error' && !force) {
+      await page.goto(SSO_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      screen = await waitForLoginScreen(page, 'initial');
+    }
+    let completedLogin = false;
+    if (screen === 'credentials') {
+      if (!EPOS_USERNAME || !EPOS_PASSWORD) throw new Error('Configure EPOS_USERNAME and EPOS_PASSWORD in the worker environment.');
+      await page.locator(USER_SELECTOR).first().fill(EPOS_USERNAME);
+      await page.locator('input[type="password"]:visible').first().fill(EPOS_PASSWORD);
+      appState.autoLoginRetryAfter = Date.now() + 30 * 60000;
+      await page.locator('button[type="submit"]:visible, .submission-form__btn:visible, input[type="submit"]:visible').first().click();
+      screen = await waitForLoginScreen(page, 'after-credentials');
+      completedLogin = true;
+    }
+    if (screen === 'credentials-rejected') throw new Error('Epos Now rejected credentials. Check the configured username and password.');
+    if (screen === 'challenge') {
+      if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) throw new Error('Epos requires 2FA. Configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.');
+      appState.autoLoginRetryAfter = Date.now() + 30 * 60000;
+      const sendCode = page.getByRole('button', { name: /^(send sms|send code|text me)$/i })
+        .or(page.getByRole('link', { name: /^(send sms|send code)$/i })).first();
+      // Register the waiter before requesting delivery or notifying Telegram.
+      const codePromise = waitFor2FACode();
+      let code;
+      try {
+        [code] = await Promise.all([codePromise, (async () => {
+          if (await sendCode.isVisible()) await sendCode.click();
+          const response = await sendTelegramMessage('Epos Now requires SMS verification. Reply with your code within 5 minutes.');
+          if (!response?.ok) throw new Error('Could not deliver the Telegram 2FA prompt.');
+        })()]);
+      } finally {
+        appState.pending2FACode?.reject(new Error('2FA request ended.'));
+      }
 
-    // Save authenticated session state
-    const context = await getBrowserContext();
-    await context.storageState({ path: STORAGE_STATE_PATH });
-    console.log('Saved authenticated session to storageState.json');
+      const trustDevice = page.getByRole('checkbox', { name: /remember|trust/i }).first();
+      if (await trustDevice.isVisible()) await trustDevice.check();
+
+      const codeFields = page.locator('input[maxlength="1"]:visible, input[type="tel"]:visible, input[type="number"]:visible, input[type="text"]:visible, input[autocomplete="one-time-code"]:visible');
+      try {
+        await codeFields.first().waitFor({ state: 'visible', timeout: 15000 });
+        if (await codeFields.count() === code.length) {
+          for (let i = 0; i < code.length; i++) await codeFields.nth(i).fill(code[i]);
+        } else {
+          const namedField = page.locator('input[autocomplete="one-time-code"]:visible, input[name*="code" i]:visible, input[id*="code" i]:visible').first();
+          await (await namedField.isVisible() ? namedField : codeFields.first()).fill(code);
+        }
+      } catch {
+        // A Playwright fill error can include the value. Keep the SMS code out of error reports.
+        throw new Error('Could not enter the verification code on the Epos challenge screen.');
+      }
+      // Some Epos forms submit automatically on the last digit.
+      if (await codeFields.first().isVisible()) {
+        const verify = page.locator('button[type="submit"]:visible, input[type="submit"]:visible')
+          .or(page.getByRole('button', { name: /^(verify|submit|continue|log in|next)$/i })).first();
+        if (await verify.isVisible()) await verify.click();
+        else await codeFields.first().press('Enter');
+      }
+      screen = await waitForLoginScreen(page, 'after-code');
+      completedLogin = true;
+    }
+    if (screen === 'code-rejected') throw new Error('Epos Now rejected the verification code. Use /login to try again.');
+    if (screen === 'dashboard') screen = await openReport(page);
+    if (screen !== 'report') throw new Error('Login did not reach the Epos transactions report.');
+
     appState.isAuthenticated = true;
-    appState.consecutive2FAFailures = 0;
-
-    // Send confirmation & screenshot
-    try {
-      const finalBuf = await page.screenshot();
-      await sendTelegramPhoto(finalBuf, '✅ Logged In Screen');
-    } catch (_) {}
-
-    await sendTelegramMessage(`🎉 *Logged in successfully!* Epos Now session is active and saved for future syncs.`);
+    appState.autoLoginRetryAfter = 0;
+    appState.pageTitle = await page.title();
+    await sessionStore.save(await page.context().storageState());
+    if (force || completedLogin) await sendTelegramMessage('Logged in to Epos Now. The transactions report is ready.');
     return page;
   } catch (err) {
     appState.isAuthenticated = false;
-    appState.lastError = err.message;
-    const stackTop = err.stack ? err.stack.split('\n').slice(0, 3).join('\n') : '';
-    console.error('Login flow failed:', err.message, stackTop);
-    try {
-      if (err.message.includes('Timed out waiting for 2FA code')) {
-        await sendTelegramMessage(
-          `⏰ *2FA Code Request Expired*\n\n` +
-          `No code was received within 5 minutes. Auto-login is now paused for 30 minutes.\n` +
-          `Type */login* whenever you wish to log in.`
-        );
-      } else if (appState.activePage && !err.message.includes('rejected credentials') && !err.message.includes('rejected the code') && !err.message.includes('Auto-login paused')) {
-        await appState.activePage.waitForTimeout(1000);
-        const errBuf = await appState.activePage.screenshot();
-        await sendTelegramPhoto(errBuf, `❌ Login Error: ${err.message.slice(0, 100)}\n${stackTop.slice(0, 120)}`);
-      }
-    } catch (_) {}
+    if (err.code !== 'EPOS_LOGIN_COOLDOWN') {
+      appState.lastError = err.message;
+      console.warn('[Login]', err.message);
+    }
     throw err;
-  } finally {
-    appState.isLoggingIn = false;
   }
 }
 
@@ -2324,10 +2151,6 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
             else if (f.includes('psp') || f.includes('ref')) pspStr = t;
           });
 
-          if (!dateStr) {
-            const dM = rText.match(/(\b\d{1,2}[\/\-\.]\d{1,2}(?:[\/\-\.]\d{2,4})?\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?\b|\btoday\b|\byesterday\b)/i);
-            if (dM) dateStr = dM[1];
-          }
           if (!timeStr) {
             const tM = rText.match(/(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[apAP][mM])?)/i);
             if (tM) timeStr = tM[1];
@@ -2393,11 +2216,10 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         for (let i = 0; i < trs.length; i++) {
           const rText = trs[i].innerText.replace(/\s+/g, ' ').trim();
           if (!rText || rText.toLowerCase().includes('transaction report')) continue;
-          const dM = rText.match(/(\b\d{1,2}[\/\-\.]\d{1,2}(?:[\/\-\.]\d{2,4})?\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?\b|\btoday\b|\byesterday\b)/i);
+          const iso = parseAnyDate(rText);
           const tM = rText.match(/(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[apAP][mM])?)/i);
           const aM = rText.match(/(?:[\$£€]\s*)?([0-9]+\.[0-9]{2})/);
-          if (dM && tM && aM) {
-            const iso = parseAnyDate(dM[1]);
+          if (iso && tM && aM) {
             const hr = parseTimeStr(tM[1]);
             const amt = parseFloat(aM[1]);
             const isCash = /\bcash\b/i.test(rText);
@@ -2420,8 +2242,13 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     }, { defaultYear, defaultDateIso, yesterdayIso });
 
     if (pageRows.length === 0) {
-      console.log(`[EposScrape] Page ${pageNum}: 0 rows found. Finishing pagination.`);
-      break;
+      const reportUrl = new URL(page.url());
+      const emptyReport = page.getByText(/^(no (?:rows|results|data|records|transactions)(?: (?:found|available|to (?:display|show)))?|0\s*[–-]\s*0 of 0)[.!]?$/i).first();
+      if (pageNum !== 1 || reportUrl.origin + reportUrl.pathname.replace(/\/$/, '') !== TARGET_URL ||
+          !(await emptyReport.isVisible()) || await page.locator('[aria-busy="true"]:visible, [role="progressbar"]:visible').count()) {
+        throw new Error('Epos report has no readable transaction rows or confirmed empty state. Sales were not saved.');
+      }
+      return { daysBatch: [], txRows: [], totalTx: 0, pagesLoaded: 1 };
     }
 
     let addedThisPage = 0;
@@ -2436,9 +2263,8 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
 
     console.log(`[EposScrape] Page ${pageNum}: found ${pageRows.length} rows, added ${addedThisPage} new (total: ${allTxList.length})`);
 
-    // If no new rows were added, we have reached the end of available pages
     if (addedThisPage === 0 && pageNum > 1) {
-      console.log(`[EposScrape] Page ${pageNum}: 0 new rows added. All transactions captured across ${pageNum - 1} page(s).`);
+      console.log(`[EposScrape] Page ${pageNum}: no new transactions after advancing. Finishing pagination.`);
       break;
     }
 
@@ -2486,7 +2312,6 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
           if (isUsable(btn)) {
             btn.scrollIntoView({ behavior: 'instant', block: 'center' });
             btn.click();
-            btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
             return true;
           }
         } catch (_) {}
@@ -2499,7 +2324,6 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         if (isUsable(arrowBtn)) {
           arrowBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
           arrowBtn.click();
-          arrowBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
           return true;
         }
       }
@@ -2629,6 +2453,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
 
   let hsRes = await fetch(`${SUPABASE_URL}/rest/v1/hourly_sales?on_conflict=date,store_id`, {
     method: 'POST',
+    signal: AbortSignal.timeout(30000),
     headers: {
       'apikey': SUPABASE_KEY,
       'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -2651,6 +2476,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       }));
       hsRes = await fetch(`${SUPABASE_URL}/rest/v1/hourly_sales?on_conflict=date,store_id`, {
         method: 'POST',
+        signal: AbortSignal.timeout(30000),
         headers: {
           'apikey': SUPABASE_KEY,
           'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -2674,6 +2500,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     const chunk = scrapeResult.txRows.slice(i, i + 100);
     let txRes = await fetch(`${SUPABASE_URL}/rest/v1/raw_transactions?on_conflict=id`, {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: {
         'apikey': SUPABASE_KEY,
         'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -2693,6 +2520,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         });
         txRes = await fetch(`${SUPABASE_URL}/rest/v1/raw_transactions?on_conflict=id`, {
           method: 'POST',
+          signal: AbortSignal.timeout(30000),
           headers: {
             'apikey': SUPABASE_KEY,
             'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -2745,8 +2573,9 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
     return;
   }
 
-  if (appState.isSyncing) {
-    console.log('Sync is already running. Skipping.');
+  if (appState.isSyncing || filteringReport || resettingBrowser) {
+    if (isManual) throw new Error('Another browser operation is in progress.');
+    console.log('Browser is busy. Skipping scheduled sync.');
     return;
   }
   appState.isSyncing = true;
@@ -2754,11 +2583,6 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
   try {
     console.log(`\n============================\nStarting sync run at ${new Date().toISOString()}...\nMode: Today's Live Sales\n============================`);
     const page = await ensureLoggedIn(false, isManual);
-
-    console.log('Loading fresh transactions report page for Today...');
-    await page.goto(TARGET_URL, { waitUntil: 'load', timeout: 45000 });
-    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-    await page.waitForTimeout(2000);
 
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(new Date());
     const ranges = splitDateRangeIntoChunks(from || today, to || today, 31);
@@ -2805,6 +2629,10 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
     }
     return appState.lastSyncResult;
   } catch (err) {
+    if (!isManual && err.code === 'EPOS_LOGIN_COOLDOWN') {
+      console.log('[Sync] ' + err.message);
+      return;
+    }
     appState.consecutiveFailures++;
     appState.lastError = err.message;
     console.error('Sync failed:', err);
@@ -2825,32 +2653,21 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
 // Keep-Alive Heartbeat (Maintains active Epos Now session 24/7)
 // ----------------------------------------------------
 async function sessionHeartbeat() {
-  if (appState.isSyncing || appState.isLoggingIn || appState.isPaused) return;
-  try {
-    const page = await getActivePage();
-    if (page) {
-      const currentUrl = page.url();
-      if (!currentUrl.includes('eposnowhq.com')) {
-        console.log('[Heartbeat] Navigating to Epos Now to prime session...');
-        await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 35000 });
-      } else {
-        // Light touch on DOM to keep cookie session active
-        await page.evaluate(() => document.title).catch(() => {});
-      }
-
-      const urlNow = page.url().toLowerCase();
-      const isLoginPage = urlNow.includes('login') || urlNow.includes('onboarding-oauth');
-      if (!isLoginPage && (urlNow.includes('reporting.eposnowhq.com') || urlNow.includes('eposnowhq.com'))) {
-        appState.isAuthenticated = true;
-      } else {
-        console.log('[Heartbeat] Session appears logged out. Awaiting manual /login or scheduled run.');
-        appState.isAuthenticated = false;
-        // Do NOT call ensureLoggedIn here! Heartbeat must NEVER trigger automated 2FA SMS prompts in the background!
-      }
+  if (!appState.isAuthenticated || appState.isSyncing || appState.isLoggingIn || appState.isPaused ||
+      filteringReport || resettingBrowser || heartbeatPromise) return;
+  const page = appState.activePage;
+  if (!page || page.isClosed()) return;
+  heartbeatPromise = (async () => {
+    try {
+      // Refresh the report so the browser can renew its cookies. Only loginToReport submits forms.
+      appState.isAuthenticated = await openReport(page) === 'report';
+      if (appState.isAuthenticated) await sessionStore.save(await page.context().storageState());
+    } catch (err) {
+      appState.isAuthenticated = false;
+      console.warn('[Heartbeat] Could not verify the report:', err.message);
     }
-  } catch (err) {
-    console.warn('[Heartbeat] Notice during session heartbeat:', err.message);
-  }
+  })().finally(() => { heartbeatPromise = null; });
+  return heartbeatPromise;
 }
 
 // Helper to get local time in configured timezone (default Australia/Perth)

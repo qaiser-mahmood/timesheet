@@ -1,0 +1,6 @@
+node_modules
+.env
+.env.*
+storageState.json
+storageState.json.tmp
+.bookmarklet-tokens.json

@@ -12,7 +12,7 @@ function sourceBetween(source, start, end) {
  const b = source.indexOf(end, a + start.length); assert.notEqual(b, -1, end);
  return source.slice(a, b);
 }
-function worker() {
+function worker({ env = {}, chromium = {}, sessionStore = { load: async () => undefined, save: async () => {} } } = {}) {
  const routes = [];
  const app = {use(){},listen(){}};
  for (const method of ['get','post','all']) app[method] = (route,...handlers) => routes.push({method,route,handlers});
@@ -20,10 +20,11 @@ function worker() {
  let clock = Date.now();
  const context = {
   require: name => name === 'express' ? express : name === 'dotenv' ? {config(){}} :
-   name === 'node-cron' ? {schedule(){}} : name === 'playwright' ? {chromium:{}} :
+   name === 'node-cron' ? {schedule(){}} : name === 'playwright' ? {chromium} :
+   name === './session-store' ? {createSessionStore:()=>sessionStore} :
    name === 'fs' ? {existsSync:()=>false,writeFileSync(){}} : require(name),
-  process:{env:{LOYVERSE_TOKEN:'test',SUPABASE_SERVICE_ROLE_KEY:'test'},uptime:()=>0},
-  __dirname:path.join(root,'epos-sync-worker'), Buffer,URL,Intl,
+  process:{env:{LOYVERSE_TOKEN:'test',SUPABASE_SERVICE_ROLE_KEY:'test',...env},uptime:()=>0},
+  __dirname:path.join(root,'epos-sync-worker'), Buffer,URL,Intl,AbortSignal,
   Date:class extends Date {static now(){return clock;}},
   console:{log(){},warn(){},error(){}},setTimeout,clearTimeout,
   fetch:async()=>{throw Error('Unexpected network call');}
@@ -151,6 +152,163 @@ test('Epos sync applies every requested range and records a fresh result',async(
  const result=await w.context.runSync(true,false,'2026-09-01','2026-10-25');
  assert.equal(applied.length,2);assert.equal(applied[0].from,'2026-09-01');assert.equal(applied[1].to,'2026-10-25');assert.equal(result.txCount,2);
 });
+test('a verified report clears the SMS cooldown and scheduled sync reuses it', async () => {
+  const w = worker();
+  const page = { title: async () => 'Transactions', context: () => ({ storageState: async () => ({}) }) };
+  w.context.getActivePage = async () => page;
+  w.context.openReport = async () => 'report';
+  vm.runInContext('appState.autoLoginRetryAfter = Date.now() + 1800000', w.context);
+  assert.equal(await w.context.ensureLoggedIn(), page);
+  assert.equal(vm.runInContext('appState.autoLoginRetryAfter', w.context), 0);
+  assert.equal(vm.runInContext('appState.isAuthenticated', w.context), true);
+});
+
+test('a failed challenge cools down credential submission without counting skipped runs as failures', async () => {
+  const w = worker();
+  w.context.getActivePage = async () => ({});
+  w.context.openReport = async () => 'credentials';
+  vm.runInContext('appState.autoLoginRetryAfter = Date.now() + 1800000', w.context);
+  await w.context.runSync();
+  assert.equal(vm.runInContext('appState.consecutiveFailures', w.context), 0);
+  assert.equal(vm.runInContext('appState.isSyncing', w.context), false);
+  w.advance(1800001);
+  await assert.rejects(w.context.ensureLoggedIn(), /Configure EPOS_USERNAME/);
+});
+
+test('concurrent login callers share one verification challenge, including an immediate Telegram reply', async () => {
+  const w = worker({ env: { TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_CHAT_ID: 'test' } });
+  let prompts = 0;
+  let reportChecks = 0;
+  let digits = '';
+  const control = {
+    first() { return this; }, or() { return this; }, isVisible: async () => false,
+    count: async () => 1, waitFor: async () => {}, fill: async value => { digits = value; }
+  };
+  const page = { getByRole: () => control, locator: () => control, title: async () => 'Transactions',
+    context: () => ({ storageState: async () => ({}) }) };
+  w.context.getActivePage = async () => page;
+  w.context.openReport = async () => { reportChecks++; return 'challenge'; };
+  w.context.waitForLoginScreen = async (_, phase) => {
+    assert.equal(phase, 'after-code');
+    assert.equal(digits, '123456');
+    return 'report';
+  };
+  w.context.sendTelegramMessage = async message => {
+    if (message.includes('Reply with your code')) {
+      prompts++;
+      vm.runInContext("appState.pending2FACode.resolve('123456')", w.context);
+    }
+    return { ok: true };
+  };
+  const results = await Promise.all([w.context.ensureLoggedIn(), w.context.ensureLoggedIn()]);
+  assert.deepEqual(results, [page, page]);
+  assert.equal(prompts, 1);
+  assert.equal(reportChecks, 1);
+  assert.equal(vm.runInContext('appState.pending2FACode', w.context), null);
+});
+
+test('an SSO error uses the sign-in portal once and an unverified dashboard never saves a session', async () => {
+  let saves = 0;
+  const w = worker({ sessionStore: { save: async () => { saves++; } } });
+  const urls = [];
+  w.context.getActivePage = async () => ({ goto: async url => { urls.push(url); } });
+  w.context.openReport = async () => 'sso-error';
+  w.context.waitForLoginScreen = async () => 'dashboard';
+  await assert.rejects(w.context.ensureLoggedIn(), /did not reach/);
+  assert.deepEqual(urls, ['https://www.eposnowhq.com/sso/Auth/SignIn']);
+  assert.equal(saves, 0);
+});
+
+test('a Chromium disconnect releases stale handles and concurrent callers open just one replacement', async () => {
+  const { EventEmitter } = require('node:events');
+  const browsers = [];
+  let pages = 0;
+  const chromium = { launch: async () => {
+    const browser = new EventEmitter();
+    browser.isConnected = () => true;
+    browser.newContext = async () => {
+      const context = new EventEmitter();
+      context.newPage = async () => { pages++; return Object.assign(new EventEmitter(), { isClosed: () => false }); };
+      return context;
+    };
+    browsers.push(browser);
+    return browser;
+  } };
+  const w = worker({ chromium });
+  const first = await w.context.getActivePage();
+  browsers[0].emit('disconnected');
+  const [second, shared] = await Promise.all([w.context.getActivePage(), w.context.getActivePage()]);
+  assert.notEqual(first, second);
+  assert.equal(second, shared);
+  assert.equal(browsers.length, 2);
+  assert.equal(pages, 2);
+});
+
+test('only a confirmed empty transactions report completes without writing sales', async () => {
+  const w = worker();
+  const locator = { first() { return this; }, count: async () => 0 };
+  let empty = true;
+  let url = 'https://reporting.eposnowhq.com/transactions';
+  const page = { locator: () => locator, evaluate: async () => [], url: () => url,
+    getByText: () => ({ first() { return this; }, isVisible: async () => empty }) };
+  const scrape = () => w.context.scrapeAndSaveCurrentPage(page, 'today', false, '2026-12-01', '2026-12-01');
+  assert.equal((await scrape()).totalTx, 0);
+  empty = false;
+  await assert.rejects(scrape(), /no readable transaction rows/);
+  empty = true;
+  url = 'https://login.eposnowhq.com/login';
+  await assert.rejects(scrape(), /no readable transaction rows/);
+});
+
+test('a row with a month name followed by a time uses the report year', async () => {
+  const w = worker();
+  w.context.fetch = async () => dbResponse();
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Australia/Perth', day: 'numeric', month: 'short' });
+  const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Perth' }).format(new Date());
+  const row = { innerText: parts.format(new Date()) + ' 09:30 $12.00 Card', getAttribute: () => 'sale', querySelectorAll: () => [] };
+  const document = { querySelector: () => null, querySelectorAll: selector => selector.startsWith('.MuiDataGrid-row') ? [row] : [] };
+  const locator = { first() { return this; }, count: async () => 0 };
+  const page = { locator: () => locator,
+    evaluate: (fn, args) => vm.runInNewContext('(' + fn.toString() + ')(args)', { document, args }) };
+  const result = await w.context.scrapeAndSaveCurrentPage(page, 'today', false, date, date);
+  assert.equal(result.daysBatch[0].date, date);
+  assert.equal(result.daysBatch[0].hourly['09:00'], 12);
+});
+
+test('a cold start restores an encrypted private backup and rejects altered or foreign backups', async t => {
+  const { createSessionStore } = require('../epos-sync-worker/session-store');
+  const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'epos-session-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const file = path.join(temp, 'storageState.json');
+  const config = { file, bucket: 'epos', username: 'shop', encryptionKey: Buffer.alloc(32, 7).toString('base64'),
+    projectUrl: 'https://example.invalid', serviceKey: 'test' };
+  let backup;
+  let writes = 0;
+  let isPublic = false;
+  const api = async (url, options) => {
+    if (url.includes('/bucket/')) return Response.json({ public: isPublic });
+    if (options.method === 'POST') { writes++; backup = Buffer.from(options.body); }
+    return new Response(backup);
+  };
+  const state = { cookies: [{ name: 'session', value: 'test-cookie-value' }], origins: [] };
+  const store = createSessionStore(config, api);
+  isPublic = true;
+  await store.save(state);
+  assert.equal(writes, 0);
+  isPublic = false;
+  await store.save(state);
+  await store.save(state);
+  assert.equal(writes, 1);
+  assert.equal(backup.includes('test-cookie-value'), false);
+  fs.unlinkSync(file);
+  assert.deepEqual(await createSessionStore(config, api).load(), state);
+  fs.writeFileSync(file, '{');
+  assert.deepEqual(await createSessionStore(config, api).load(), state);
+  assert.equal(await createSessionStore({ ...config, username: 'other' }, api).load(), undefined);
+  backup[backup.length - 1] ^= 1;
+  assert.equal(await store.load(), undefined);
+});
+
 test('busy sync is reported as in progress rather than a completed stale result',async()=>{
  const w=worker();vm.runInContext('appState.isSyncing = true;',w.context);
  const res=response();await w.route('/sync').handlers[1]({query:{wait:'true'}},res);
