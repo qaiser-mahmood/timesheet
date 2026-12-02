@@ -6,12 +6,16 @@ on:
 jobs:
   regressions:
     runs-on: ubuntu-latest
+    container: mcr.microsoft.com/playwright:v1.45.0-jammy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: npm install --ignore-scripts --no-package-lock --no-audit --no-fund
+        working-directory: epos-sync-worker
       - run: node --test tests/regressions.cjs tests/roster.cjs tests/bas-print.cjs
         env:
           TZ: Australia/Perth
+          EPOS_TEST_CHROMIUM: '1'
       - run: node --check epos-sync-worker/server.js

@@ -7,7 +7,7 @@ An autonomous, 100% free cloud background worker running Playwright and Telegram
 ## ✨ Features
 - **Headless Cloud Playwright**: Runs on Render.com's free Docker tier.
 - **Telegram 2FA SMS Forwarding**: When Epos Now sends an SMS verification code, the bot asks you on Telegram (`@anatolya_epos_bot`), you reply with the 6-digit code, and it signs in & remembers the session.
-- **Persistent Session & Keep-Alive**: Saves browser session cookies and sends sliding heartbeats so 2FA is only needed once.
+- **Session recovery**: The worker checks the transactions report before requesting a new login and refreshes an active session between syncs. Epos controls when verification expires.
 - **Automatic Scheduled Sync**: Scrapes transactions every 15 minutes and upserts into Supabase.
 - **Instant On-Demand Telegram Commands**:
   - `/sync` - Run an immediate sync and get total sales & transactions breakdown in Telegram.
@@ -61,7 +61,19 @@ Click **Create Web Service**.
    > 📱 *Epos Now SMS 2FA Code Required*
    > *Reply directly with your 6-digit code*
 4. Reply with the code (e.g. `482910`).
-5. The worker enters the code, logs in, checks "Trust this device", and saves the session!
+5. The worker submits the code and saves the session after the transactions report opens. A failed login has a 30-minute automatic retry delay. A manual `/login` can retry sooner.
+
+### Preserve the login across Render restarts
+
+Render Free discards local files, including `storageState.json`, when an instance spins down, restarts or redeploys. To restore a still-valid session on a new instance, enable encrypted backups in the worker's existing Supabase project.
+
+1. Create a **private** Storage bucket such as `epos-worker-sessions`. Keep access restricted to the worker's service role.
+2. Set `EPOS_SESSION_BUCKET` to the bucket name and `EPOS_SESSION_KEY` to a random 32-byte key encoded as base64 in Render's secret environment variables. Generate the key with a password manager or `openssl rand -base64 32`. The worker also needs `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`.
+3. After the updated worker starts, complete one login. It encrypts the browser state before uploading it. Each Epos username has a separate backup. When restoring a session, the worker checks that the transactions report opens before starting a sync.
+
+Both backup settings are optional. With local storage alone, a new Render Free instance can require SMS verification again. Rotating the encryption key also requires a fresh login.
+
+The worker restores only sessions saved for the configured Epos username. On the first run after upgrading from an older session file, Epos may ask for one more login to establish an account-bound session.
 
 ---
 
@@ -70,7 +82,7 @@ Render's free tier spins down after 15 minutes of inactivity. To keep your sync 
 1. Go to [cron-job.org](https://cron-job.org/) (100% free).
 2. Create a new cron job pointing to: `https://your-app-name.onrender.com/health`
 3. Set schedule: **Every 10 minutes** between **8:00 AM and 9:00 PM AWST**.
-This keeps the worker active and syncing transactions live throughout the workday at zero cost!
+The worker's internal scheduler and Telegram polling run only while the Render process is awake. The Epos session heartbeat is outbound traffic. Render uses inbound traffic to decide when to spin down a Free web service. [Render Free service limits](https://render.com/docs/free#spinning-down-on-idle)
 
 ## Security and reliability update
 
@@ -93,6 +105,8 @@ From the repository root with Node.js 20 or newer:
 node --test tests/regressions.cjs tests/roster.cjs tests/bas-print.cjs
 node --check epos-sync-worker/server.js
 ~~~
+
+CI also runs the SMS form test in Chromium. To include it locally, install the worker's npm dependencies, run `npx playwright install chromium` from `epos-sync-worker`, and set `EPOS_TEST_CHROMIUM=1` before running the tests.
 
 Tests use isolated DOM/API/database substitutes and do not contact the live POS, Firebase, or Supabase. They cover authentication gates, upload token scope and expiry, safe shop-specific mutations, complete pagination, date handling, rendering, failure messages, payroll worksheet behavior, and ten roster duration-edit scenarios. Verify live Google sign-in, database constraints, Epos selectors, and POS connectivity in staging before deploying.
 
