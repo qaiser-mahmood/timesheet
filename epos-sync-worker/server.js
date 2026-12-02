@@ -1720,8 +1720,13 @@ async function loginToReport(force, isManual) {
     let completedLogin = false;
     if (screen === 'credentials') {
       if (!EPOS_USERNAME || !EPOS_PASSWORD) throw new Error('Configure EPOS_USERNAME and EPOS_PASSWORD in the worker environment.');
-      await page.locator(USER_SELECTOR).first().fill(EPOS_USERNAME);
-      await page.locator('input[type="password"]:visible').first().fill(EPOS_PASSWORD);
+      try {
+        await page.locator(USER_SELECTOR).first().fill(EPOS_USERNAME);
+        await page.locator('input[type="password"]:visible').first().fill(EPOS_PASSWORD);
+      } catch {
+        // Playwright fill errors can include the supplied value in their call log.
+        throw new Error('Could not enter the Epos login credentials.');
+      }
       appState.autoLoginRetryAfter = Date.now() + 30 * 60000;
       await page.locator('button[type="submit"]:visible, .submission-form__btn:visible, input[type="submit"]:visible').first().click();
       screen = await waitForLoginScreen(page, 'after-credentials');
@@ -1749,13 +1754,14 @@ async function loginToReport(force, isManual) {
       const trustDevice = page.getByRole('checkbox', { name: /remember|trust/i }).first();
       if (await trustDevice.isVisible()) await trustDevice.check();
 
-      const codeFields = page.locator('input[maxlength="1"]:visible, input[type="tel"]:visible, input[type="number"]:visible, input[type="text"]:visible, input[autocomplete="one-time-code"]:visible');
+      const namedCodeSelector = 'input[autocomplete="one-time-code"]:visible, input[name*="code" i]:visible, input[id*="code" i]:visible';
+      const codeFields = page.locator(namedCodeSelector + ', input[maxlength="1"]:visible, input[type="tel"]:visible, input[type="number"]:visible, input[type="text"]:visible');
       try {
         await codeFields.first().waitFor({ state: 'visible', timeout: 15000 });
         if (await codeFields.count() === code.length) {
           for (let i = 0; i < code.length; i++) await codeFields.nth(i).fill(code[i]);
         } else {
-          const namedField = page.locator('input[autocomplete="one-time-code"]:visible, input[name*="code" i]:visible, input[id*="code" i]:visible').first();
+          const namedField = page.locator(namedCodeSelector).first();
           await (await namedField.isVisible() ? namedField : codeFields.first()).fill(code);
         }
       } catch {

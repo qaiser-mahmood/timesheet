@@ -175,6 +175,66 @@ test('a failed challenge cools down credential submission without counting skipp
   await assert.rejects(w.context.ensureLoggedIn(), /Configure EPOS_USERNAME/);
 });
 
+test('credential-entry failures expose only a safe message to status, logs and Telegram', async () => {
+  const env = { EPOS_USERNAME: 'fixture-user', EPOS_PASSWORD: 'fixture-password' };
+  const safeMessage = 'Could not enter the Epos login credentials.';
+  for (const failingField of Object.values(env)) {
+    const w = worker({ env });
+    const diagnostics = [];
+    w.context.console.warn = w.context.console.error = (...args) => diagnostics.push(args.join(' '));
+    w.context.sendTelegramMessage = async message => diagnostics.push(message);
+    const field = {
+      first() { return this; },
+      async fill(value) {
+        if (value === failingField) throw new Error('Sensitive field diagnostic: ' + value);
+      }
+    };
+    w.context.getActivePage = async () => ({ locator: () => field });
+    w.context.openReport = async () => 'credentials';
+    await assert.rejects(w.context.runSync(true, true), { message: safeMessage });
+    const health = w.routes.find(r => Array.isArray(r.route) && r.route.includes('/health'));
+    const res = response();
+    await health.handlers[0]({}, res);
+    assert.equal(res.body.syncState.lastError, safeMessage);
+    assert.ok(diagnostics.some(message => message.includes(safeMessage)));
+    assert.ok(diagnostics.every(message => !message.includes(failingField)));
+  }
+});
+
+test('Chromium submits an SMS field named code with no explicit type', { skip: process.env.EPOS_TEST_CHROMIUM !== '1' }, async t => {
+  const { chromium } = require('../epos-sync-worker/node_modules/playwright');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const reportUrl = 'https://reporting.eposnowhq.com/transactions';
+  const challengeUrl = 'https://login.eposnowhq.com/challenge';
+  let submitted = false;
+  await page.route('**/*', async route => {
+    const request = route.request();
+    let body;
+    if (request.url() === reportUrl) {
+      body = submitted ? '<div class="MuiDataGrid-root">Transactions</div>' : '<script>location.replace("' + challengeUrl + '")</script>';
+    } else if (request.url() === challengeUrl) {
+      body = '<form method="post" action="/verify"><label>Verification code<input name="code" inputmode="numeric"></label><button type="submit">Verify</button></form>';
+    } else if (request.url() === 'https://login.eposnowhq.com/verify') {
+      submitted = request.method() === 'POST' && new URLSearchParams(request.postData()).get('code') === '123456';
+      body = '<script>location.replace("' + reportUrl + '")</script>';
+    } else {
+      return route.abort();
+    }
+    return route.fulfill({ contentType: 'text/html', body });
+  });
+  const w = worker({ env: { TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_CHAT_ID: 'test' } });
+  w.context.getActivePage = async () => page;
+  w.context.sendTelegramMessage = async message => {
+    if (message.includes('Reply with your code')) vm.runInContext("appState.pending2FACode.resolve('123456')", w.context);
+    return { ok: true };
+  };
+  assert.equal(await w.context.ensureLoggedIn(), page);
+  assert.equal(submitted, true);
+  assert.equal(page.url(), reportUrl);
+});
+
 test('concurrent login callers share one verification challenge, including an immediate Telegram reply', async () => {
   const w = worker({ env: { TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_CHAT_ID: 'test' } });
   let prompts = 0;
@@ -275,6 +335,23 @@ test('a row with a month name followed by a time uses the report year', async ()
   assert.equal(result.daysBatch[0].hourly['09:00'], 12);
 });
 
+test('the local session cache requires a matching account and ignores untagged legacy state', async t => {
+  const { createSessionStore } = require('../epos-sync-worker/session-store');
+  const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'epos-local-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const file = path.join(temp, 'storageState.json');
+  const store = username => createSessionStore({ file, username });
+  const state = { cookies: [{ name: 'session', value: 'local-fixture' }], origins: [] };
+  await store('first').save(state);
+  assert.deepEqual(await store(' First ').load(), state);
+  assert.equal(await store('second').load(), undefined);
+  assert.equal(await store(' ').load(), undefined);
+  await store(' ').save({ cookies: [], origins: [] });
+  assert.deepEqual(await store('first').load(), state);
+  fs.writeFileSync(file, JSON.stringify(state));
+  assert.equal(await store('first').load(), undefined);
+});
+
 test('a cold start restores an encrypted private backup and rejects altered or foreign backups', async t => {
   const { createSessionStore } = require('../epos-sync-worker/session-store');
   const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'epos-session-'));
@@ -302,6 +379,8 @@ test('a cold start restores an encrypted private backup and rejects altered or f
   assert.equal(backup.includes('test-cookie-value'), false);
   fs.unlinkSync(file);
   assert.deepEqual(await createSessionStore(config, api).load(), state);
+  await createSessionStore({ file, username: 'other' }).save({ cookies: [], origins: [] });
+  assert.deepEqual(await store.load(), state);
   fs.writeFileSync(file, '{');
   assert.deepEqual(await createSessionStore(config, api).load(), state);
   assert.equal(await createSessionStore({ ...config, username: 'other' }, api).load(), undefined);

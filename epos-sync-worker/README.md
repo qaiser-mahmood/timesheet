@@ -73,6 +73,8 @@ Render Free discards local files, including `storageState.json`, when an instanc
 
 Both backup settings are optional. With local storage alone, a new Render Free instance can require SMS verification again. Rotating the encryption key also requires a fresh login.
 
+The worker restores only sessions saved for the configured Epos username. On the first run after upgrading from an older session file, Epos may ask for one more login to establish an account-bound session.
+
 ---
 
 ## ⚡ Free 24/7 Keep-Alive (Preventing Render Sleep)
@@ -103,6 +105,8 @@ From the repository root with Node.js 20 or newer:
 node --test tests/regressions.cjs tests/roster.cjs tests/bas-print.cjs
 node --check epos-sync-worker/server.js
 ~~~
+
+CI also runs the SMS form test in Chromium. To include it locally, install the worker's npm dependencies, run `npx playwright install chromium` from `epos-sync-worker`, and set `EPOS_TEST_CHROMIUM=1` before running the tests.
 
 Tests use isolated DOM/API/database substitutes and do not contact the live POS, Firebase, or Supabase. They cover authentication gates, upload token scope and expiry, safe shop-specific mutations, complete pagination, date handling, rendering, failure messages, payroll worksheet behavior, and ten roster duration-edit scenarios. Verify live Google sign-in, database constraints, Epos selectors, and POS connectivity in staging before deploying.
 
