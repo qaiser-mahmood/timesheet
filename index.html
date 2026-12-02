@@ -1739,7 +1739,7 @@
                         <span>💡</span> Multi-Store Pay Rules:
                     </div>
                     <ul class="list-disc list-inside text-[11px] text-slate-300 space-y-0.5">
-                        <li>Rate changes apply from Monday of the current Perth pay week.</li>
+                        <li>Choose the date the new rates start. Each shift uses the rates in effect on its date.</li>
                         <li><b>Anatolya Kebabs</b>: Cash Rate ($) + Tax Rate ($) split.</li>
                         <li><b>Green Juice Bar</b>: 100% Cash (no tax pay). Supports standard Mon–Sat cash rate and optional Sunday cash rate.</li>
                     </ul>
@@ -2092,6 +2092,7 @@
         window.openStaffModal = openStaffModal;
         window.closeStaffModal = closeStaffModal;
         window.renderStaffRatesList = renderStaffRatesList;
+        window.showDatedStaffRates = showDatedStaffRates;
         window.saveStaffRateItem = saveStaffRateItem;
         window.openAddNewStaffPrompt = openAddNewStaffPrompt;
         window.openLoyverseSyncModal = openLoyverseSyncModal;
@@ -2113,6 +2114,10 @@
             if (value === null || value === undefined || value === '') return fallback;
             const number = Number(value);
             return Number.isFinite(number) ? number : fallback;
+        }
+
+        function staffRatesOnDate(staff, date) {
+            return staff.rateHistory?.find(r => r.effectiveFrom <= date);
         }
 
         function shiftPay(hours, hourlyRate) {
@@ -2868,11 +2873,13 @@
                         const isOwner = staffObj.name.trim().toLowerCase() === 'qaiser';
                         const isSunday = new Date(selectedDate + 'T12:00:00Z').getUTCDay() === 0;
                         const isGj = storeId === 'green_juice';
-                        const baseCash = numberOrDefault(staffObj.cashRate, 25);
-                        const gjCash = numberOrDefault(staffObj.gjCashRate, baseCash);
-                        let cashRate = isGj ? (isSunday ? numberOrDefault(staffObj.gjSundayRate, gjCash) : gjCash) : baseCash;
-                        let taxRate = numberOrDefault(staffObj.taxRate, 30);
-                        if (existing && selectedDate < getMondayString(getLocalTodayIso())) {
+                        const dated = staffRatesOnDate(staffObj, selectedDate);
+                        const rates = dated || staffObj;
+                        const baseCash = numberOrDefault(rates.cashRate, 25);
+                        const gjCash = numberOrDefault(rates.gjCashRate, baseCash);
+                        let cashRate = isGj ? (isSunday ? numberOrDefault(rates.gjSundayRate, gjCash) : gjCash) : baseCash;
+                        let taxRate = numberOrDefault(rates.taxRate, 30);
+                        if (existing && !dated) {
                             cashRate = numberOrDefault(existing.cashRate, cashRate);
                             taxRate = numberOrDefault(existing.taxRate, taxRate);
                         }
@@ -4465,6 +4472,12 @@
             if (modal) modal.classList.add('hidden');
         }
 
+        function staffRateHistoryRows(staff) {
+            return (staff.rateHistory || []).map(r => `<tr><td class="text-left">${escapeHtml(r.effectiveFrom)}</td>${
+                [r.cashRate, r.taxRate, r.gjCashRate, r.gjSundayRate].map(v => `<td>$${Number(v).toFixed(2)}</td>`).join('')
+            }</tr>`).join('');
+        }
+
         function renderStaffRatesList() {
             const container = document.getElementById('staffRatesListContainer');
             if (!container) return;
@@ -4482,7 +4495,7 @@
                 const isActive = (!s.status || s.status.toLowerCase() !== 'inactive');
 
                 html += `
-                    <div class="bg-slate-800/90 border border-slate-700 rounded-xl p-3 space-y-2.5 shadow-sm">
+                    <div data-staff-rate-card class="bg-slate-800/90 border border-slate-700 rounded-xl p-3 space-y-2.5 shadow-sm">
                         <div class="flex items-center justify-between border-b border-slate-700/60 pb-2">
                             <div class="flex items-center gap-2">
                                 <span class="text-sm font-bold text-white flex items-center gap-1.5">
@@ -4516,26 +4529,38 @@
                             </label>
                         </div>
 
+                        <label class="flex items-center gap-2 text-[11px] text-slate-300">
+                            Rates effective from
+                            <input type="date" id="staff_rate_date_${idx}" value="${getLocalTodayIso()}"
+                                onchange="showDatedStaffRates(${idx})" class="bg-slate-950 border border-slate-700 rounded p-1 text-white">
+                        </label>
                         <!-- Pay Rates Grid -->
                         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                             <div class="bg-slate-900/70 p-2 rounded-lg border border-slate-800 space-y-1">
                                 <label class="block text-[9px] font-bold text-amber-400 uppercase">Anatolya Cash ($)</label>
-                                <input type="number" step="0.5" id="staff_ak_cash_${idx}" value="${isOwner ? 0 : (s.cashRate !== undefined ? s.cashRate : 25)}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
+                                <input type="number" step="0.01" min="0" id="staff_ak_cash_${idx}" value="${isOwner ? 0 : (s.cashRate !== undefined ? s.cashRate : 25)}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
                             </div>
                             <div class="bg-slate-900/70 p-2 rounded-lg border border-slate-800 space-y-1">
                                 <label class="block text-[9px] font-bold text-amber-400 uppercase">Anatolya Tax ($)</label>
-                                <input type="number" step="0.5" id="staff_ak_tax_${idx}" value="${isOwner ? 0 : (s.taxRate !== undefined ? s.taxRate : 30)}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
+                                <input type="number" step="0.01" min="0" id="staff_ak_tax_${idx}" value="${isOwner ? 0 : (s.taxRate !== undefined ? s.taxRate : 30)}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
                             </div>
                             <div class="bg-slate-900/70 p-2 rounded-lg border border-slate-800 space-y-1">
                                 <label class="block text-[9px] font-bold text-emerald-400 uppercase">GJ Cash (Mon–Sat) ($)</label>
-                                <input type="number" step="0.5" id="staff_gj_cash_${idx}" value="${isOwner ? 0 : (s.gjCashRate !== undefined ? s.gjCashRate : numberOrDefault(s.cashRate, 25))}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
+                                <input type="number" step="0.01" min="0" id="staff_gj_cash_${idx}" value="${isOwner ? 0 : (s.gjCashRate !== undefined ? s.gjCashRate : numberOrDefault(s.cashRate, 25))}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
                             </div>
                             <div class="bg-slate-900/70 p-2 rounded-lg border border-slate-800 space-y-1">
                                 <label class="block text-[9px] font-bold text-emerald-400 uppercase">GJ Sunday Cash ($)</label>
-                                <input type="number" step="0.5" id="staff_gj_sun_${idx}" value="${isOwner ? 0 : (s.gjSundayRate !== undefined ? s.gjSundayRate : numberOrDefault(s.gjCashRate, numberOrDefault(s.cashRate, 25)))}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
+                                <input type="number" step="0.01" min="0" id="staff_gj_sun_${idx}" value="${isOwner ? 0 : (s.gjSundayRate !== undefined ? s.gjSundayRate : numberOrDefault(s.gjCashRate, numberOrDefault(s.cashRate, 25)))}" ${isOwner ? 'readonly' : ''} class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono font-bold text-xs">
                             </div>
                         </div>
 
+                        ${s.rateHistory?.length ? `<details class="text-[11px] text-slate-300">
+                            <summary class="cursor-pointer">Rate history</summary>
+                            <table class="mt-1 w-full text-right">
+                                <thead><tr><th class="text-left">From</th><th>AK cash</th><th>AK tax</th><th>GJ cash</th><th>GJ Sun</th></tr></thead>
+                                <tbody>${staffRateHistoryRows(s)}</tbody>
+                            </table>
+                        </details>` : ''}
                         <div class="flex items-center justify-between pt-1">
                             <span id="staff_save_status_${idx}" class="text-[10px] text-slate-400 italic"></span>
                             <button type="button" onclick="saveStaffRateItem(${idx})" class="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white font-bold rounded-md text-[11px] transition shadow flex items-center gap-1 cursor-pointer">
@@ -4547,6 +4572,15 @@
             });
 
             container.innerHTML = html;
+        }
+
+        function showDatedStaffRates(idx) {
+            const staff = staffRegistry[idx];
+            const date = document.getElementById(`staff_rate_date_${idx}`).value;
+            const rates = staffRatesOnDate(staff, date) || staff;
+            for (const [field, key] of [['ak_cash','cashRate'], ['ak_tax','taxRate'], ['gj_cash','gjCashRate'], ['gj_sun','gjSundayRate']]) {
+                document.getElementById(`staff_${field}_${idx}`).value = rates[key];
+            }
         }
 
         async function saveStaffRateItem(idx) {
@@ -4568,7 +4602,14 @@
             if (chkGJ && chkGJ.checked) stores.push('green_juice');
             if (stores.length === 0) stores.push('anatolya');
 
+            const effectiveFrom = document.getElementById(`staff_rate_date_${idx}`).value;
+            if (!effectiveFrom || [akCash, akTax, gjCash, gjSun].some(input =>
+                !input || input.value === '' || !input.checkValidity())) {
+                if (statusSpan) statusSpan.innerText = 'Enter an effective date and a valid amount for each rate.';
+                return;
+            }
             const updated = {
+                effectiveFrom,
                 name: s.name,
                 cash_rate: isOwner ? 0 : (parseFloat(akCash ? akCash.value : s.cashRate) || 0),
                 cashRate: isOwner ? 0 : (parseFloat(akCash ? akCash.value : s.cashRate) || 0),
@@ -4588,13 +4629,6 @@
                 const res = await callSheetApi({ action: "save_staff", staff: updated });
                 if (res && res.status === "error") throw new Error(res.message);
 
-                s.cashRate = updated.cash_rate;
-                s.taxRate = updated.tax_rate;
-                s.gjCashRate = updated.gj_cash_rate;
-                s.gjSundayRate = updated.gj_sunday_rate;
-                s.stores = updated.stores;
-                s.status = updated.status;
-
                 if (statusSpan) {
                     statusSpan.innerText = "✅ Saved!";
                     statusSpan.className = "text-[10px] text-emerald-400 font-semibold";
@@ -4602,6 +4636,12 @@
                 }
 
                 await loadCloudData({ force: true });
+                const current = staffRegistry.find(person => person.name === s.name);
+                if (current) {
+                    const card = document.getElementById(`staff_rate_date_${idx}`).closest('[data-staff-rate-card]');
+                    const history = card?.querySelector('details tbody');
+                    if (history) history.innerHTML = staffRateHistoryRows(current);
+                }
             } catch (err) {
                 console.error("Error saving staff rates:", err);
                 if (statusSpan) {

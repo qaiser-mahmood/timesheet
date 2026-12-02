@@ -38,7 +38,7 @@ function staffRates(staff) {
 }
 
 async function loadRosterRates() {
-  const rows = await supabaseServerFetchAll('weekly_staff_rates?select=*&order=name_key.asc,effective_week.desc');
+  const rows = await supabaseServerFetchAll('staff_rate_history?select=*&order=name_key.asc,effective_from.desc');
   const history = new Map();
   for (const row of rows) {
     if (!history.has(row.name_key)) history.set(row.name_key, []);
@@ -51,7 +51,7 @@ function ratesForShift(history, name, store, date, savedCashRate, savedTaxRate) 
   const key = String(name).trim().toLowerCase();
   if (key === 'qaiser') return { cashRate: 0, taxRate: 0 };
   const isGj = store === 'green_juice';
-  const record = history.get(key)?.find(r => r.effective_week <= date);
+  const record = history.get(key)?.find(r => r.effective_from <= date);
   if (!record) {
     return { cashRate: numberOrDefault(savedCashRate), taxRate: isGj ? 0 : numberOrDefault(savedTaxRate) };
   }
@@ -517,12 +517,18 @@ app.post('/api/data', requireAuthorizedManager, async (req, res) => {
       };
     });
 
-    const staff = (staffRows || []).map(s => ({
-      name: s.name,
-      ...staffRates(s),
-      stores: s.stores || 'anatolya,green_juice',
-      status: s.status || 'Active'
-    }));
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(new Date());
+    const staff = (staffRows || []).map(s => {
+      const history = rateHistory.get(s.name.trim().toLowerCase()) || [];
+      const current = history.find(r => r.effective_from <= today);
+      return {
+        name: s.name,
+        ...staffRates(current || s),
+        rateHistory: history.map(r => ({ effectiveFrom: r.effective_from, ...staffRates(r) })),
+        stores: s.stores || 'anatolya,green_juice',
+        status: s.status || 'Active'
+      };
+    });
 
     const sales = (salesRows || []).map(s => {
       const tot = Number(s.total_sales) || 0;
@@ -721,7 +727,14 @@ app.post('/api/mutate', requireAuthorizedManager, async (req, res) => {
       let storesVal = s.stores || 'anatolya,green_juice';
       if (Array.isArray(storesVal)) storesVal = storesVal.join(',');
 
+      const effectiveFrom = s.effectiveFrom ?? new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(new Date());
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom) ||
+          !Number.isFinite(Date.parse(effectiveFrom)) ||
+          new Date(effectiveFrom).toISOString().slice(0, 10) !== effectiveFrom) {
+        return res.status(400).json({ error: 'Choose a valid effective date for the staff rates.' });
+      }
       const row = {
+        rate_effective_from: effectiveFrom,
         name: s.name.toString().trim(),
         cash_rate: cRate,
         tax_rate: tRate,

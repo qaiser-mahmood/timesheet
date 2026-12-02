@@ -114,10 +114,10 @@ test('weekly rates fix an existing 36-hour roster and keep its pay stable after 
  roster.push({date:'2026-11-29', name:'Staff', store_id:'anatolya', total_hours:5, tax_hours:0, cash_rate:21});
  roster.push({date:'2026-12-07', name:'Staff', store_id:'anatolya', total_hours:5, tax_hours:0, cash_rate:22});
  const rates = [
-  {name_key:'staff', effective_week:'2026-12-07', cash_rate:24},
-  {name_key:'staff', effective_week:'2026-11-30', cash_rate:23}
+  {name_key:'staff', effective_from:'2026-12-07', cash_rate:24},
+  {name_key:'staff', effective_from:'2026-11-30', cash_rate:23}
  ];
- w.context.fetch = async url => dbResponse(url.includes('/weekly_staff_rates?') ? rates : url.includes('/roster?') ? roster : []);
+ w.context.fetch = async url => dbResponse(url.includes('/staff_rate_history?') ? rates : url.includes('/roster?') ? roster : []);
  const res = response();
  await w.route('/api/data').handlers[1]({},res);
  assert.equal(res.statusCode,200);
@@ -126,6 +126,35 @@ test('weekly rates fix an existing 36-hour roster and keep its pay stable after 
  assert.equal(week.reduce((sum,s) => sum + s.cashHours*s.cashRate,0),828);
  assert.equal(res.body.logs[5].cashRate,21);
  assert.equal(res.body.logs[6].cashRate,24);
+});
+test('each shift uses its effective date including midweek changes and Green Juice Sundays', async () => {
+ const w = worker();
+ const base = {name_key:'staff',effective_from:'2026-11-30',cash_rate:23,tax_rate:30,gj_cash_rate:25,gj_sunday_rate:28};
+ const changes = [{...base,effective_from:'2026-12-04',cash_rate:24,tax_rate:32,gj_cash_rate:26,gj_sunday_rate:31},base];
+ const rows = [];
+ for (const date of ['2026-11-29','2026-12-03','2026-12-04','2026-12-06']) {
+  for (const store_id of ['anatolya','green_juice']) rows.push({name:'Staff',date,store_id,cash_rate:21,tax_rate:27,total_hours:8,tax_hours:3,cash_hours:5});
+ }
+ w.context.fetch = async url => dbResponse(url.includes('/staff_rate_history?') ? changes : url.includes('/roster?') ? rows : []);
+ const res = response();await w.route('/api/data').handlers[1]({},res);
+ assert.equal(res.statusCode,200);
+ const amounts = Array.from(res.body.logs, s => [s.cashHours * s.cashRate, s.taxHours * s.taxRate]);
+ assert.deepEqual(amounts, [[105,81],[168,0],[115,90],[200,0],[120,96],[208,0],[120,96],[248,0]]);
+});
+test('saving staff rates sends the selected date in the same write and rejects invalid dates', async () => {
+ const w = worker();
+ const writes = [];
+ w.context.fetch = async (url, opts) => { writes.push(JSON.parse(opts.body)); return dbResponse(); };
+ const save = async effectiveFrom => {
+  const res = response();
+  await w.route('/api/mutate').handlers[1]({body:{action:'save_staff',staff:{name:'Staff',effectiveFrom,cashRate:23,taxRate:30,gjCashRate:25,gjSundayRate:27}}},res);
+  return res.statusCode;
+ };
+ assert.equal(await save('2026-12-04'),200);
+ assert.equal(await save('2026-02-30'),400);
+ assert.equal(writes.length,1);
+ assert.equal(writes[0].rate_effective_from,'2026-12-04');
+ assert.equal(writes[0].gj_sunday_rate,27);
 });
 test('copying a new roster week applies current shop and Sunday rates in one write',async()=>{
  const w=worker();
@@ -137,7 +166,7 @@ test('copying a new roster week applies current shop and Sunday rates in one wri
  let writes=[];
  w.context.fetch=async(url,opts)=>{
   if (opts?.method==='POST') { writes.push(JSON.parse(opts.body)); return dbResponse(); }
-  if (url.includes('/weekly_staff_rates?')) return dbResponse([{name_key:'staff',effective_week:'2099-11-30',cash_rate:23,tax_rate:30,gj_cash_rate:25,gj_sunday_rate:0}]);
+  if (url.includes('/staff_rate_history?')) return dbResponse([{name_key:'staff',effective_from:'2099-11-30',cash_rate:23,tax_rate:30,gj_cash_rate:25,gj_sunday_rate:0}]);
   return dbResponse(shifts);
  };
  const res=response();await w.route('/api/mutate').handlers[1]({body:{action:'copy_previous_week',targetWeekMonday:'2099-11-30'}},res);

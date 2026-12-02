@@ -76,6 +76,17 @@ test('default and saved shift times, overnight duration, and rates by shop and d
    assert.equal(fields.payRate.value, store === 'anatolya' ? '23.00' : (i === 6 ? '31.00' : '25.00'));
   }
  }
+ context.staffRegistry[0].rateHistory = [
+  {effectiveFrom:'2026-12-04',cashRate:24,taxRate:32,gjCashRate:26,gjSundayRate:31},
+  {effectiveFrom:'2026-11-30',cashRate:23,taxRate:30,gjCashRate:25,gjSundayRate:28}
+ ];
+ for (const [store,date,expected] of [['anatolya',dates[3],'23.00'],['anatolya',dates[4],'24.00'],
+                                      ['green_juice',dates[4],'26.00'],['green_juice',dates[6],'31.00']]) {
+  context.currentStore = store;
+  fields.date.value = date;
+  context.applyStaffRateDefaults();
+  assert.equal(fields.payRate.value, expected);
+ }
  context.currentStore = 'anatolya';
  fields.date.value = '2026-11-29';
  context.dataStore.push({name:'Staff', store_id:'anatolya', date:fields.date.value, from:'19:30', to:'02:45', cashRate:0, taxRate:28});
