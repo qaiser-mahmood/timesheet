@@ -306,18 +306,48 @@ test('a Chromium disconnect releases stale handles and concurrent callers open j
 
 test('only a confirmed empty transactions report completes without writing sales', async () => {
   const w = worker();
+  let loading = false;
   const locator = { first() { return this; }, count: async () => 0 };
-  let empty = true;
+  let message = 'No transaction found';
   let url = 'https://reporting.eposnowhq.com/transactions';
-  const page = { locator: () => locator, evaluate: async () => [], url: () => url,
-    getByText: () => ({ first() { return this; }, isVisible: async () => empty }) };
+  const page = { locator: selector => selector.includes('aria-busy') ? { count: async () => Number(loading) } : locator,
+    evaluate: async () => [], url: () => url,
+    getByText: pattern => ({ first() { return this; }, isVisible: async () => pattern.test(message) }) };
   const scrape = () => w.context.scrapeAndSaveCurrentPage(page, 'today', false, '2026-12-01', '2026-12-01');
   assert.equal((await scrape()).totalTx, 0);
-  empty = false;
+  message = 'No transactions found';
+  assert.equal((await scrape()).totalTx, 0);
+  message = 'Please try again with different search criteria.';
   await assert.rejects(scrape(), /no readable transaction rows/);
-  empty = true;
+  message = 'No transaction found';
+  loading = true;
+  await assert.rejects(scrape(), /no readable transaction rows/);
+  loading = false;
   url = 'https://login.eposnowhq.com/login';
   await assert.rejects(scrape(), /no readable transaction rows/);
+});
+
+test('scheduled Today sync accepts the Epos empty report without changing stored sales', { skip: process.env.EPOS_TEST_CHROMIUM !== '1' }, async t => {
+  const { chromium } = require('../epos-sync-worker/node_modules/playwright');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route('**/*', route => {
+    if (route.request().url() !== 'https://reporting.eposnowhq.com/transactions') return route.abort();
+    return route.fulfill({ contentType: 'text/html', body: `<main>
+      <h1>Transactions</h1><button aria-label="Filters">Filters</button><span>Today</span>
+      <section><strong>No transaction found</strong><p>Please try again with different search criteria.</p></section>
+    </main>` });
+  });
+  const w = worker();
+  w.context.getActivePage = async () => page;
+  let requests = 0;
+  w.context.fetch = async () => { requests++; throw new Error('Unexpected worker request'); };
+  const result = await w.context.runSync();
+  assert.equal(result.txCount, 0);
+  assert.equal(result.days, 0);
+  assert.equal(requests, 0);
+  assert.ok(vm.runInContext('appState.lastSyncTime', w.context));
 });
 
 test('a row with a month name followed by a time uses the report year', async () => {

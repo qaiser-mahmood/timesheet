@@ -2249,7 +2249,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
 
     if (pageRows.length === 0) {
       const reportUrl = new URL(page.url());
-      const emptyReport = page.getByText(/^(no (?:rows|results|data|records|transactions)(?: (?:found|available|to (?:display|show)))?|0\s*[–-]\s*0 of 0)[.!]?$/i).first();
+      const emptyReport = page.getByText(/^(no transaction found|no (?:rows|results|data|records|transactions)(?: (?:found|available|to (?:display|show)))?|0\s*[–-]\s*0 of 0)[.!]?$/i).first();
       if (pageNum !== 1 || reportUrl.origin + reportUrl.pathname.replace(/\/$/, '') !== TARGET_URL ||
           !(await emptyReport.isVisible()) || await page.locator('[aria-busy="true"]:visible, [role="progressbar"]:visible').count()) {
         throw new Error('Epos report has no readable transaction rows or confirmed empty state. Sales were not saved.');
