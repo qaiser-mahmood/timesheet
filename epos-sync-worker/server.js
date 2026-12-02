@@ -13,6 +13,54 @@ function numberOrDefault(value, fallback = 0) {
   return Number.isFinite(number) ? number : fallback;
 }
 
+function rosterHours(total, tax, cash, store, name) {
+  const totalUnits = Math.max(0, Math.round(numberOrDefault(total) * 100));
+  let taxUnits = 0;
+  let cashUnits = 0;
+  if (String(name).trim().toLowerCase() !== 'qaiser') {
+    if (store !== 'green_juice') {
+      // Older rows may have only the cash allocation. Explicit zero tax is meaningful.
+      const assignedTax = numberOrDefault(tax, totalUnits / 100 - numberOrDefault(cash));
+      taxUnits = Math.min(totalUnits, Math.max(0, Math.round(assignedTax * 100)));
+    }
+    cashUnits = totalUnits - taxUnits;
+  }
+  return { total_hours: totalUnits / 100, tax_hours: taxUnits / 100, cash_hours: cashUnits / 100 };
+}
+
+function staffRates(staff) {
+  const isOwner = String(staff.name ?? staff.name_key).trim().toLowerCase() === 'qaiser';
+  const cashRate = isOwner ? 0 : numberOrDefault(staff.cash_rate, 25);
+  const taxRate = isOwner ? 0 : numberOrDefault(staff.tax_rate, 30);
+  const gjCashRate = isOwner ? 0 : numberOrDefault(staff.gj_cash_rate, cashRate);
+  const gjSundayRate = isOwner ? 0 : numberOrDefault(staff.gj_sunday_rate, gjCashRate);
+  return { cashRate, taxRate, gjCashRate, gjSundayRate };
+}
+
+async function loadRosterRates() {
+  const rows = await supabaseServerFetchAll('staff_rate_history?select=*&order=name_key.asc,effective_from.desc');
+  const history = new Map();
+  for (const row of rows) {
+    if (!history.has(row.name_key)) history.set(row.name_key, []);
+    history.get(row.name_key).push(row);
+  }
+  return history;
+}
+
+function ratesForShift(history, name, store, date, savedCashRate, savedTaxRate) {
+  const key = String(name).trim().toLowerCase();
+  if (key === 'qaiser') return { cashRate: 0, taxRate: 0 };
+  const isGj = store === 'green_juice';
+  const record = history.get(key)?.find(r => r.effective_from <= date);
+  if (!record) {
+    return { cashRate: numberOrDefault(savedCashRate), taxRate: isGj ? 0 : numberOrDefault(savedTaxRate) };
+  }
+  const rates = staffRates(record);
+  if (!isGj) return { cashRate: rates.cashRate, taxRate: rates.taxRate };
+  const sunday = new Date(date + 'T12:00:00Z').getUTCDay() === 0;
+  return { cashRate: sunday ? rates.gjSundayRate : rates.gjCashRate, taxRate: 0 };
+}
+
 // Configuration
 const PORT = process.env.PORT || 3000;
 const EPOS_USERNAME = process.env.EPOS_USERNAME || '';
@@ -437,11 +485,12 @@ app.get('/sync-status', requireAuthorizedManager, (req, res) => {
 // Secure Data Retrieval (Staff, Roster, Hourly Sales, Expenses)
 app.post('/api/data', requireAuthorizedManager, async (req, res) => {
   try {
-    const [staffRows, rosterRows, salesRows, expenseRows] = await Promise.all([
+    const [staffRows, rosterRows, salesRows, expenseRows, rateHistory] = await Promise.all([
       supabaseServerFetch('staff?select=*&order=name.asc'),
       supabaseServerFetchAll('roster?select=*&order=date.asc'),
       supabaseServerFetchAll('hourly_sales?select=*&order=date.asc'),
-      supabaseServerFetchAll('expenses?select=*&order=date.desc')
+      supabaseServerFetchAll('expenses?select=*&order=date.desc'),
+      loadRosterRates()
     ]);
 
     const cleanDateStr = (d) => {
@@ -453,31 +502,29 @@ app.post('/api/data', requireAuthorizedManager, async (req, res) => {
     };
 
     const logs = (rosterRows || []).map(r => {
-      const isGj = (r.store_id === 'green_juice');
-      const totH = Number(r.total_hours) || 0;
+      const hours = rosterHours(r.total_hours, r.tax_hours, r.cash_hours, r.store_id, r.name);
       return {
         date: r.date,
         weekCommencing: r.week_commencing || r.date,
         name: r.name,
         from: r.shift_from || '',
         to: r.shift_to || '',
-        cashRate: Number(r.cash_rate) || 0,
-        taxRate: isGj ? 0 : (Number(r.tax_rate) || 0),
-        totalHours: totH,
-        cashHours: isGj ? totH : (Number(r.cash_hours) || 0),
-        taxHours: isGj ? 0 : (Number(r.tax_hours) || 0),
+        ...ratesForShift(rateHistory, r.name, r.store_id, r.date, r.cash_rate, r.tax_rate),
+        totalHours: hours.total_hours,
+        cashHours: hours.cash_hours,
+        taxHours: hours.tax_hours,
         store_id: r.store_id || 'anatolya'
       };
     });
 
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(new Date());
     const staff = (staffRows || []).map(s => {
-      const isOwner = (s.name && s.name.toString().trim().toLowerCase() === 'qaiser');
+      const history = rateHistory.get(s.name.trim().toLowerCase()) || [];
+      const current = history.find(r => r.effective_from <= today);
       return {
         name: s.name,
-        cashRate: isOwner ? 0 : numberOrDefault(s.cash_rate, 25),
-        taxRate: isOwner ? 0 : numberOrDefault(s.tax_rate, 30),
-        gjCashRate: isOwner ? 0 : numberOrDefault(s.gj_cash_rate, numberOrDefault(s.cash_rate, 25)),
-        gjSundayRate: isOwner ? 0 : numberOrDefault(s.gj_sunday_rate, numberOrDefault(s.gj_cash_rate, numberOrDefault(s.cash_rate, 25))),
+        ...staffRates(current || s),
+        rateHistory: history.map(r => ({ effectiveFrom: r.effective_from, ...staffRates(r) })),
         stores: s.stores || 'anatolya,green_juice',
         status: s.status || 'Active'
       };
@@ -587,7 +634,6 @@ app.post('/api/mutate', requireAuthorizedManager, async (req, res) => {
       const e = payload.entry;
       const cleanD = cleanDateStr(e.date);
       const isGj = (e.store_id === 'green_juice');
-      const totH = Number(e.totalHours) || 0;
       const row = {
         date: cleanD,
         week_commencing: e.weekCommencing || getMondayString(cleanD),
@@ -596,9 +642,7 @@ app.post('/api/mutate', requireAuthorizedManager, async (req, res) => {
         shift_to: e.to || '',
         cash_rate: Number(e.cashRate) || 0,
         tax_rate: isGj ? 0 : (Number(e.taxRate) || 0),
-        total_hours: totH,
-        cash_hours: isGj ? totH : (Number(e.cashHours) || 0),
-        tax_hours: isGj ? 0 : (Number(e.taxHours) || 0),
+        ...rosterHours(e.totalHours, e.taxHours, e.cashHours, e.store_id, e.name),
         store_id: e.store_id || 'anatolya',
         updated_at: new Date().toISOString()
       };
@@ -683,7 +727,14 @@ app.post('/api/mutate', requireAuthorizedManager, async (req, res) => {
       let storesVal = s.stores || 'anatolya,green_juice';
       if (Array.isArray(storesVal)) storesVal = storesVal.join(',');
 
+      const effectiveFrom = s.effectiveFrom ?? new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(new Date());
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom) ||
+          !Number.isFinite(Date.parse(effectiveFrom)) ||
+          new Date(effectiveFrom).toISOString().slice(0, 10) !== effectiveFrom) {
+        return res.status(400).json({ error: 'Choose a valid effective date for the staff rates.' });
+      }
       const row = {
+        rate_effective_from: effectiveFrom,
         name: s.name.toString().trim(),
         cash_rate: cRate,
         tax_rate: tRate,
@@ -692,22 +743,11 @@ app.post('/api/mutate', requireAuthorizedManager, async (req, res) => {
         stores: storesVal,
         status: s.status || 'Active'
       };
-      try {
-        await supabaseServerFetch('staff?on_conflict=name', {
-          method: 'POST',
-          headers: { 'Prefer': 'resolution=merge-duplicates' },
-          body: JSON.stringify(row)
-        });
-      } catch (err) {
-        delete row.gj_cash_rate;
-        delete row.gj_sunday_rate;
-        delete row.stores;
-        await supabaseServerFetch('staff?on_conflict=name', {
-          method: 'POST',
-          headers: { 'Prefer': 'resolution=merge-duplicates' },
-          body: JSON.stringify(row)
-        });
-      }
+      await supabaseServerFetch('staff?on_conflict=name', {
+        method: 'POST',
+        headers: { 'Prefer': 'resolution=merge-duplicates' },
+        body: JSON.stringify(row)
+      });
       return res.json({ status: 'success' });
     }
 
@@ -743,22 +783,20 @@ app.post('/api/mutate', requireAuthorizedManager, async (req, res) => {
       if (!prevShifts || prevShifts.length === 0) {
         return res.json({ status: 'success', count: 0 });
       }
+      const rateHistory = await loadRosterRates();
       const copied = prevShifts.map(s => {
         const nextDate = addDaysString(s.date, 7);
         const sStore = s.store_id || 'anatolya';
-        const isGj = (sStore === 'green_juice');
-        const totH = Number(s.total_hours) || 0;
+        const { cashRate, taxRate } = ratesForShift(rateHistory, s.name, sStore, nextDate, s.cash_rate, s.tax_rate);
         return {
           date: nextDate,
           week_commencing: targetMon,
           name: s.name,
           shift_from: s.shift_from || '',
           shift_to: s.shift_to || '',
-          cash_rate: Number(s.cash_rate) || 0,
-          tax_rate: isGj ? 0 : (Number(s.tax_rate) || 0),
-          total_hours: totH,
-          cash_hours: isGj ? totH : (Number(s.cash_hours) || 0),
-          tax_hours: isGj ? 0 : (Number(s.tax_hours) || 0),
+          cash_rate: cashRate,
+          tax_rate: taxRate,
+          ...rosterHours(s.total_hours, s.tax_hours, s.cash_hours, sStore, s.name),
           store_id: sStore,
           updated_at: new Date().toISOString()
         };
