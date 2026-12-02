@@ -79,6 +79,72 @@ test('zero staff rates survive data loading',async()=>{
  const staff=res.body.staff[0];
  for(const key of ['cashRate','taxRate','gjCashRate','gjSundayRate'])assert.equal(staff[key],0,key);
 });
+test('roster reads and saves use assigned tax hours and allocate the remaining shift to cash',async()=>{
+ const w=worker();
+ const fixtures=[
+  {store:'anatolya',total:7.5,tax:6,cash:0,expected:[6,1.5]},
+  {store:'anatolya',total:5,tax:5.5,cash:0,expected:[5,0]},
+  {store:'anatolya',total:7.5,tax:0,cash:5,expected:[0,7.5]},
+  {store:'anatolya',total:8,tax:null,cash:3,expected:[5,3]},
+  {store:'green_juice',total:7.25,tax:4,cash:1,expected:[0,7.25]},
+  {store:'green_juice',name:'Qaiser',total:8,tax:0,cash:8,expected:[0,0]}
+ ];
+ for (const f of fixtures) {
+  const name=f.name || 'Staff';
+  let written;
+  w.context.fetch=async(url,opts)=>{
+   if (opts?.method==='POST') written=JSON.parse(opts.body);
+   return dbResponse(url.includes('/roster?') ? [{name,store_id:f.store,total_hours:f.total,tax_hours:f.tax,cash_hours:f.cash}] : []);
+  };
+  const read=response();await w.route('/api/data').handlers[1]({},read);
+  assert.equal(read.statusCode,200);
+  assert.deepEqual([read.body.logs[0].taxHours, read.body.logs[0].cashHours],f.expected);
+  const saved=response();
+  await w.route('/api/mutate').handlers[1]({body:{action:'save',entry:{name,date:'2026-12-01',store_id:f.store,totalHours:f.total,taxHours:f.tax,cashHours:f.cash}}},saved);
+  assert.equal(saved.statusCode,200);
+  assert.deepEqual([written.tax_hours,written.cash_hours],f.expected);
+ }
+});
+test('weekly rates fix an existing 36-hour roster and keep its pay stable after a later raise', async () => {
+ const w = worker();
+ const dates = ['2026-12-01','2026-12-02','2026-12-04','2026-12-05','2026-12-06'];
+ const hours = [7.5,7.5,5.5,8,7.5];
+ const roster = dates.map((date,i) => ({date, name:'STAFF', store_id:'anatolya', total_hours:hours[i],
+  tax_hours:0, cash_hours:hours[i], cash_rate:i === 3 ? 22 : 23}));
+ roster.push({date:'2026-11-29', name:'Staff', store_id:'anatolya', total_hours:5, tax_hours:0, cash_rate:21});
+ roster.push({date:'2026-12-07', name:'Staff', store_id:'anatolya', total_hours:5, tax_hours:0, cash_rate:22});
+ const rates = [
+  {name_key:'staff', effective_week:'2026-12-07', cash_rate:24},
+  {name_key:'staff', effective_week:'2026-11-30', cash_rate:23}
+ ];
+ w.context.fetch = async url => dbResponse(url.includes('/weekly_staff_rates?') ? rates : url.includes('/roster?') ? roster : []);
+ const res = response();
+ await w.route('/api/data').handlers[1]({},res);
+ assert.equal(res.statusCode,200);
+ const week = res.body.logs.slice(0,5);
+ assert.equal(week.reduce((sum,s) => sum + s.cashHours,0),36);
+ assert.equal(week.reduce((sum,s) => sum + s.cashHours*s.cashRate,0),828);
+ assert.equal(res.body.logs[5].cashRate,21);
+ assert.equal(res.body.logs[6].cashRate,24);
+});
+test('copying a new roster week applies current shop and Sunday rates in one write',async()=>{
+ const w=worker();
+ const shifts = [
+  {date:'2099-11-28',store_id:'anatolya'},
+  {date:'2099-11-28',store_id:'green_juice'},
+  {date:'2099-11-29',store_id:'green_juice'}
+ ].map(row=>({...row,name:'Staff',total_hours:8,tax_hours:0,cash_hours:7,cash_rate:22,tax_rate:27}));
+ let writes=[];
+ w.context.fetch=async(url,opts)=>{
+  if (opts?.method==='POST') { writes.push(JSON.parse(opts.body)); return dbResponse(); }
+  if (url.includes('/weekly_staff_rates?')) return dbResponse([{name_key:'staff',effective_week:'2099-11-30',cash_rate:23,tax_rate:30,gj_cash_rate:25,gj_sunday_rate:0}]);
+  return dbResponse(shifts);
+ };
+ const res=response();await w.route('/api/mutate').handlers[1]({body:{action:'copy_previous_week',targetWeekMonday:'2099-11-30'}},res);
+ assert.equal(res.statusCode,200);
+ assert.equal(writes.length,1);
+ assert.deepEqual(writes[0].map(s=>[s.cash_rate,s.tax_rate,s.cash_hours]),[[23,30,8],[25,0,8],[0,0,8]]);
+});
 test('Loyverse fetches beyond 5,000 receipts before saving complete totals',async()=>{
  const w=worker();let pages=0,writes=[];
  w.context.fetch=async(url,opts)=>{

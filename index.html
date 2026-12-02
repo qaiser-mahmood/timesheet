@@ -274,7 +274,7 @@
             <div id="shiftRateInputsGrid" class="grid grid-cols-3 gap-3 items-end">
                 <div>
                     <label class="block text-[10px] sm:text-xs font-bold text-gray-700 uppercase tracking-tight">Total Hours</label>
-                    <input type="number" id="totalHours" step="0.1" readonly class="mt-1 block w-full bg-gray-100 rounded-md border-gray-300 px-2 py-1.5 border font-semibold text-gray-500 text-xs shadow-sm h-10">
+                    <input type="number" id="totalHours" step="0.01" readonly class="mt-1 block w-full bg-gray-100 rounded-md border-gray-300 px-2 py-1.5 border font-semibold text-gray-500 text-xs shadow-sm h-10">
                 </div>
                 <div>
                     <label class="block text-[10px] sm:text-xs font-bold text-gray-700 uppercase tracking-tight">Cash Rate ($)</label>
@@ -1739,6 +1739,7 @@
                         <span>💡</span> Multi-Store Pay Rules:
                     </div>
                     <ul class="list-disc list-inside text-[11px] text-slate-300 space-y-0.5">
+                        <li>Rate changes apply from Monday of the current Perth pay week.</li>
                         <li><b>Anatolya Kebabs</b>: Cash Rate ($) + Tax Rate ($) split.</li>
                         <li><b>Green Juice Bar</b>: 100% Cash (no tax pay). Supports standard Mon–Sat cash rate and optional Sunday cash rate.</li>
                     </ul>
@@ -2112,6 +2113,12 @@
             if (value === null || value === undefined || value === '') return fallback;
             const number = Number(value);
             return Number.isFinite(number) ? number : fallback;
+        }
+
+        function shiftPay(hours, hourlyRate) {
+            const hundredths = Math.round(hours * 100);
+            const rateInCents = Math.round(hourlyRate * 100);
+            return Math.round(hundredths * rateInCents / 100) / 100;
         }
 
         let isShareModeActive = false;
@@ -2619,7 +2626,6 @@
                                 s.stores = parseStoresList(s.stores);
                                 return s;
                             });
-                            populateStaffDropdowns();
                         }
                         if (responseObj.logs && Array.isArray(responseObj.logs)) {
                             dataStore = responseObj.logs.map(log => {
@@ -2648,6 +2654,7 @@
                                 return log;
                             });
                         }
+                        if (Array.isArray(responseObj.staff)) populateStaffDropdowns();
                         if (responseObj.sales && Array.isArray(responseObj.sales)) {
                             if (responseObj.expenses && Array.isArray(responseObj.expenses)) {
                                 expensesStore = responseObj.expenses.filter(x => {
@@ -2751,7 +2758,6 @@
                     const activeMonStr = getMondayString(filterWeekVal);
                     const prevMonStr = addDaysString(activeMonStr, -7);
                     const activeStoreKey = (currentStore === 'green_juice') ? 'green_juice' : 'anatolya';
-                    const isGJ = (activeStoreKey === 'green_juice');
 
                     const prevWeekShifts = dataStore.filter(entry => 
                         entry.date && entry.name && 
@@ -2782,7 +2788,6 @@
                     }
 
                     try {
-                        // 1. Try server-side action first
                         const responseObj = await callSheetApi({ action: "copy_previous_week", targetWeekMonday: activeMonStr, store_id: activeStoreKey });
                         if (responseObj && responseObj.status === "success") {
                             alert(`Success! Copied ${responseObj.count} shifts from previous week.`);
@@ -2790,37 +2795,7 @@
                             throw new Error(responseObj.message || "Server copy failed");
                         }
                     } catch (e) {
-                        console.warn("Server copy_previous_week fallback to client-side batch save:", e);
-                        // 2. Client-side fallback: map shifts with +7 days and save each
-                        let count = 0;
-                        for (let s of prevWeekShifts) {
-                            const newShiftDate = addDaysString(cleanDateStr(s.date), 7);
-                            const tot = Number(s.totalHours) || 0;
-                            const newEntry = {
-                                date: newShiftDate,
-                                weekCommencing: activeMonStr,
-                                store_id: activeStoreKey,
-                                name: s.name.toString().trim(),
-                                from: s.from,
-                                to: s.to,
-                                cashRate: s.cashRate,
-                                taxRate: isGJ ? 0 : s.taxRate,
-                                totalHours: tot,
-                                cashHours: isGJ ? tot : s.cashHours,
-                                taxHours: isGJ ? 0 : s.taxHours
-                            };
-
-                            dataStore = dataStore.filter(entry => !(cleanDateStr(entry.date) === newShiftDate && (entry.store_id || 'anatolya') === activeStoreKey && entry.name.toString().trim().toLowerCase() === newEntry.name.toLowerCase()));
-                            dataStore.push(newEntry);
-                            try {
-                                await callSheetApi({ action: "save", entry: newEntry });
-                                count++;
-                            } catch (err) {
-                                console.error("Error saving copied shift:", err);
-                            }
-                        }
-                        renderWeeklyTable();
-                        alert(`Success! Copied ${count} shifts from previous week.`);
+                        alert("Could not confirm the roster copy. " + e.message);
                     } finally {
                         if (btn) {
                             btn.innerHTML = '<span>📋</span> <span>Copy Last</span>';
@@ -2876,50 +2851,33 @@
                     const selectedDate = document.getElementById('date').value;
                     const storeId = (currentStore === 'green_juice') ? 'green_juice' : 'anatolya';
 
-                    if (selectedDate && currentSelected) {
-                        const existing = dataStore.find(e => 
-                            cleanDateStr(e.date) === cleanDateStr(selectedDate) && 
-                            (e.store_id || 'anatolya') === storeId && 
-                            e.name && e.name.toString().trim().toLowerCase() === currentSelected.toLowerCase()
-                        );
-                        if (existing && existing.from && existing.to) {
-                            document.getElementById('startTime').value = existing.from;
-                            document.getElementById('endTime').value = existing.to;
-                            calculateHoursFromTime();
-                        } else {
-                            applyDefaultShiftTimes();
-                        }
+                    const existing = dataStore.find(e => selectedDate && currentSelected &&
+                        cleanDateStr(e.date) === cleanDateStr(selectedDate) &&
+                        (e.store_id || 'anatolya') === storeId &&
+                        e.name && e.name.trim().toLowerCase() === currentSelected.trim().toLowerCase()
+                    );
+                    if (existing && existing.from && existing.to) {
+                        document.getElementById('startTime').value = existing.from;
+                        document.getElementById('endTime').value = existing.to;
+                        calculateHoursFromTime();
+                    } else {
+                        applyDefaultShiftTimes();
                     }
 
                     if (staffObj) {
-                        const isOwner = (staffObj.name && staffObj.name.toLowerCase().trim() === 'qaiser');
-                        let isSunday = false;
-                        if (selectedDate) {
-                            const [y, m, d] = selectedDate.split('-').map(Number);
-                            isSunday = (new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0);
+                        const isOwner = staffObj.name.trim().toLowerCase() === 'qaiser';
+                        const isSunday = new Date(selectedDate + 'T12:00:00Z').getUTCDay() === 0;
+                        const isGj = storeId === 'green_juice';
+                        const baseCash = numberOrDefault(staffObj.cashRate, 25);
+                        const gjCash = numberOrDefault(staffObj.gjCashRate, baseCash);
+                        let cashRate = isGj ? (isSunday ? numberOrDefault(staffObj.gjSundayRate, gjCash) : gjCash) : baseCash;
+                        let taxRate = numberOrDefault(staffObj.taxRate, 30);
+                        if (existing && selectedDate < getMondayString(getLocalTodayIso())) {
+                            cashRate = numberOrDefault(existing.cashRate, cashRate);
+                            taxRate = numberOrDefault(existing.taxRate, taxRate);
                         }
-
-                        if (currentStore === 'green_juice') {
-                            // Green Juice: 100% Cash, No Tax Pay!
-                            let cRate = 0;
-                            if (!isOwner) {
-                                if (isSunday && staffObj.gjSundayRate !== undefined && staffObj.gjSundayRate !== null && !isNaN(staffObj.gjSundayRate)) {
-                                    cRate = Number(staffObj.gjSundayRate);
-                                } else if (staffObj.gjCashRate !== undefined && staffObj.gjCashRate !== null && !isNaN(staffObj.gjCashRate)) {
-                                    cRate = Number(staffObj.gjCashRate);
-                                } else {
-                                    cRate = Number(staffObj.cashRate) || 25;
-                                }
-                            }
-                            document.getElementById('payRate').value = cRate.toFixed(2);
-                            document.getElementById('taxPayRate').value = "0.00";
-                        } else {
-                            // Anatolya / Combined
-                            const cRate = isOwner ? 0 : parseFloat(staffObj.cashRate !== undefined && staffObj.cashRate !== null ? staffObj.cashRate : 25);
-                            const tRate = isOwner ? 0 : parseFloat(staffObj.taxRate !== undefined && staffObj.taxRate !== null ? staffObj.taxRate : 30);
-                            document.getElementById('payRate').value = cRate.toFixed(2);
-                            document.getElementById('taxPayRate').value = tRate.toFixed(2);
-                        }
+                        document.getElementById('payRate').value = (isOwner ? 0 : cashRate).toFixed(2);
+                        document.getElementById('taxPayRate').value = (isOwner || isGj ? 0 : taxRate).toFixed(2);
                     }
                 }
 
@@ -2965,21 +2923,6 @@
                         }
                     }
                     
-                    const currentStaff = (document.getElementById('staffName').value || '').toString().trim();
-                    const storeId = (currentStore === 'green_juice') ? 'green_juice' : 'anatolya';
-                    const existing = dataStore.find(e => 
-                        cleanDateStr(e.date) === cleanDateStr(targetIsoDate) && 
-                        (e.store_id || 'anatolya') === storeId && 
-                        e.name && e.name.toString().trim().toLowerCase() === currentStaff.toLowerCase()
-                    );
-                    if (existing && existing.from && existing.to) {
-                        document.getElementById('startTime').value = existing.from;
-                        document.getElementById('endTime').value = existing.to;
-                        calculateHoursFromTime();
-                    } else {
-                        applyDefaultShiftTimes();
-                    }
-
                     applyStaffRateDefaults();
                     try {
                         renderHourlySalesView(targetIsoDate);
@@ -3130,16 +3073,11 @@
                     const [year, month, day] = dateInput.split('-').map(Number);
                     const dayOfWeek = new Date(year, month - 1, day).getDay(); 
                     
-                    let defaultStart = "09:00", defaultEnd = "17:00";
-                    if (currentStore === 'green_juice') {
-                        // Green Juice timings: Mon-Wed, Fri-Sun: 9am-6pm, Thu: 9am-9pm
-                        defaultStart = "09:00";
-                        defaultEnd = (dayOfWeek === 4) ? "21:00" : "18:00";
-                    } else {
-                        // Anatolya timings: Mon-Wed, Fri-Sun: 9am-5pm, Thu: 9am-8pm
-                        defaultStart = "09:00";
-                        defaultEnd = (dayOfWeek === 4) ? "20:00" : "17:00";
-                    }
+                    const isGj = currentStore === 'green_juice';
+                    const defaultStart = (isGj || dayOfWeek === 6) ? "09:00" : "09:30";
+                    const defaultEnd = isGj
+                        ? (dayOfWeek === 4 ? "21:00" : "18:00")
+                        : (dayOfWeek === 4 ? "20:00" : "17:00");
                     document.getElementById('startTime').value = defaultStart;
                     document.getElementById('endTime').value = defaultEnd;
                     calculateHoursFromTime();
@@ -3153,7 +3091,7 @@
                     const [eH, eM] = end.split(':').map(Number);
                     let diff = (eH * 60 + eM) - (sH * 60 + sM);
                     if (diff < 0) diff += 24 * 60;
-                    document.getElementById('totalHours').value = (diff / 60).toFixed(1);
+                    document.getElementById('totalHours').value = (diff / 60).toFixed(2);
                 }
 
                 document.getElementById('payForm').addEventListener('submit', async function(e) {
@@ -3341,10 +3279,14 @@
         return true;
     });
 
-    let targetRenderList = (isHistoric && weekLogs.length > 0) ? 
-        [...new Set(weekLogs.map(e => e.name))].filter(Boolean) : 
-        [...new Set([...storeStaffPool.map(s => s.name), ...weekLogs.map(e => e.name)])].filter(Boolean);
-    
+    const names = (isHistoric && weekLogs.length > 0) ? [] : storeStaffPool.map(s => s.name);
+    const targetRenderList = new Map();
+    for (const name of names.concat(weekLogs.map(e => e.name))) {
+        if (!name || !name.trim()) continue;
+        const key = name.trim().toLowerCase();
+        if (!targetRenderList.has(key)) targetRenderList.set(key, name.trim());
+    }
+    const formatHours = new Intl.NumberFormat('en-AU', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
     let globalDailyTotals = [0, 0, 0, 0, 0, 0, 0]; 
     let macroTotals = { cashH: 0, taxH: 0, cashPayout: 0, taxPayout: 0, globalHours: 0 };
     let tbodyHtml = '';
@@ -3369,8 +3311,8 @@
 
                 sCashH += recCashH;
                 sTaxH += recTaxH;
-                sCashP += (recCashH * recCashRate);
-                sTaxP += (recTaxH * recTaxRate);
+                sCashP += shiftPay(recCashH, recCashRate);
+                sTaxP += shiftPay(recTaxH, recTaxRate);
 
                 if (!isOwner) {
                     globalDailyTotals[i] += record.totalHours;
@@ -3395,8 +3337,8 @@
                     staffRowHtml += `<td class="text-center font-semibold bg-emerald-50/70 text-gray-400 border-r">—</td>
                                     <td class="text-right pr-1 font-semibold text-gray-400 bg-slate-50/30">—</td>`;
                 } else {
-                    staffRowHtml += `<td class="text-center font-semibold bg-emerald-50/70 text-emerald-900 border-r">${sCashH > 0 ? sCashH.toFixed(1) : '—'}</td>
-                                    <td class="text-right pr-1 font-semibold text-gray-800 bg-slate-50/30">${sCashP > 0 ? sCashP.toFixed(0) : '—'}</td>`;
+                    staffRowHtml += `<td class="text-center font-semibold bg-emerald-50/70 text-emerald-900 border-r">${sCashH > 0 ? formatHours.format(sCashH) : '—'}</td>
+                                    <td class="text-right pr-1 font-semibold text-gray-800 bg-slate-50/30">${sCashP > 0 ? sCashP.toFixed(2) : '—'}</td>`;
                 }
             } else {
                 if (isOwner) {
@@ -3405,10 +3347,10 @@
                                     <td class="text-right pr-1 font-semibold text-gray-400 bg-slate-50/30 border-r">—</td>
                                     <td class="text-right pr-1 font-semibold text-gray-400 bg-slate-50/30">—</td>`;
                 } else {
-                    staffRowHtml += `<td class="text-center font-semibold bg-blue-50/70 text-blue-900 border-r">${sTaxH > 0 ? sTaxH.toFixed(1) : '—'}</td>
-                                    <td class="text-center font-semibold bg-emerald-50/70 text-emerald-900 border-r">${sCashH > 0 ? sCashH.toFixed(1) : '—'}</td>
-                                    <td class="text-right pr-1 font-semibold text-gray-800 bg-slate-50/30 border-r">${sCashP > 0 ? sCashP.toFixed(0) : '—'}</td>
-                                    <td class="text-right pr-1 font-semibold text-gray-800 bg-slate-50/30">${sTaxP > 0 ? sTaxP.toFixed(0) : '—'}</td>`;
+                    staffRowHtml += `<td class="text-center font-semibold bg-blue-50/70 text-blue-900 border-r">${sTaxH > 0 ? formatHours.format(sTaxH) : '—'}</td>
+                                    <td class="text-center font-semibold bg-emerald-50/70 text-emerald-900 border-r">${sCashH > 0 ? formatHours.format(sCashH) : '—'}</td>
+                                    <td class="text-right pr-1 font-semibold text-gray-800 bg-slate-50/30 border-r">${sCashP > 0 ? sCashP.toFixed(2) : '—'}</td>
+                                    <td class="text-right pr-1 font-semibold text-gray-800 bg-slate-50/30">${sTaxP > 0 ? sTaxP.toFixed(2) : '—'}</td>`;
                 }
             }
         }
@@ -3416,21 +3358,21 @@
     });
 
     document.getElementById('weeklyTableBody').innerHTML = tbodyHtml;
-    document.getElementById('grandTotalHoursHeader').innerText = macroTotals.globalHours.toFixed(1);
+    document.getElementById('grandTotalHoursHeader').innerText = formatHours.format(macroTotals.globalHours);
     const totalPayout = (currentStore === 'green_juice') ? macroTotals.cashPayout : (macroTotals.cashPayout + macroTotals.taxPayout);
     const payoutEl = document.getElementById('grandTotalPayoutHeader');
-    if (payoutEl) payoutEl.innerText = Math.round(totalPayout).toLocaleString();
+    if (payoutEl) payoutEl.innerText = totalPayout.toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     
     let tfootHtml = `<td class="px-1 py-1.5 text-left bg-gray-200 text-gray-900 border-r uppercase text-[9px]">Totals</td>`;
-    globalDailyTotals.forEach(d => tfootHtml += `<td class="text-center text-gray-900 bg-gray-100 border-r">${d > 0 ? d.toFixed(1) : '—'}</td>`);
+    globalDailyTotals.forEach(d => tfootHtml += `<td class="text-center text-gray-900 bg-gray-100 border-r">${d > 0 ? formatHours.format(d) : '—'}</td>`);
     if (currentStore === 'green_juice') {
-        tfootHtml += `<td class="text-center bg-emerald-100 text-emerald-950 border-r">${macroTotals.cashH.toFixed(1)}</td>
-                    <td class="text-right pr-1 bg-slate-200 text-gray-900">${macroTotals.cashPayout.toFixed(0)}</td>`;
+        tfootHtml += `<td class="text-center bg-emerald-100 text-emerald-950 border-r">${formatHours.format(macroTotals.cashH)}</td>
+                    <td class="text-right pr-1 bg-slate-200 text-gray-900">${macroTotals.cashPayout.toFixed(2)}</td>`;
     } else {
-        tfootHtml += `<td class="text-center bg-blue-100 text-blue-950 border-r">${macroTotals.taxH.toFixed(1)}</td>
-                    <td class="text-center bg-emerald-100 text-emerald-950 border-r">${macroTotals.cashH.toFixed(1)}</td>
-                    <td class="text-right pr-1 bg-slate-200 text-gray-900">${macroTotals.cashPayout.toFixed(0)}</td>
-                    <td class="text-right pr-1 bg-slate-200 text-gray-900">${macroTotals.taxPayout.toFixed(0)}</td>`;
+        tfootHtml += `<td class="text-center bg-blue-100 text-blue-950 border-r">${formatHours.format(macroTotals.taxH)}</td>
+                    <td class="text-center bg-emerald-100 text-emerald-950 border-r">${formatHours.format(macroTotals.cashH)}</td>
+                    <td class="text-right pr-1 bg-slate-200 text-gray-900">${macroTotals.cashPayout.toFixed(2)}</td>
+                    <td class="text-right pr-1 bg-slate-200 text-gray-900">${macroTotals.taxPayout.toFixed(2)}</td>`;
     }
     document.getElementById('weeklyTableFoot').innerHTML = tfootHtml;
     renderCurrentAnalyticsView();
@@ -4504,8 +4446,6 @@
             // 4. Re-render UI components for active store
             populateStaffDropdowns();
             renderWeeklyTable();
-            applyDefaultShiftTimes();
-            applyStaffRateDefaults();
             renderCurrentAnalyticsView();
             const activeDate = document.getElementById('date').value;
             if (activeDate) renderHourlySalesView(activeDate);
@@ -4661,9 +4601,7 @@
                     setTimeout(() => { if (statusSpan) statusSpan.innerText = ""; }, 2500);
                 }
 
-                populateStaffDropdowns();
-                applyStaffRateDefaults();
-                renderWeeklyTable();
+                await loadCloudData({ force: true });
             } catch (err) {
                 console.error("Error saving staff rates:", err);
                 if (statusSpan) {
@@ -7952,7 +7890,7 @@ window.addEventListener('afterprint', () => document.body.classList.remove('bas-
 
                 if (!isOwner) {
                     // Roster breakdown only; actual W1/W2 are entered from payroll records.
-                    shiftTaxPay = (th * tr);
+                    shiftTaxPay = shiftPay(th, tr);
                     shiftWithheld = 0; // Actual withholding comes from payroll, never a fixed percentage.
                     totalWagesW1 += shiftTaxPay;
                     totalTaxWithheldW2 += shiftWithheld;
@@ -8039,7 +7977,7 @@ window.addEventListener('afterprint', () => document.body.classList.remove('bas-
                             const tr = Number(shift.taxRate) || 0;
                             const ch = Math.min(totH, Math.max(0, Number(shift.cashHours) || 0));
                             const th = Math.max(0, totH - ch);
-                            const taxPay = (th * tr);
+                            const taxPay = shiftPay(th, tr);
                             vW1 += taxPay;
                             // No per-venue withholding is inferred from roster rates.
                         });
@@ -8300,9 +8238,9 @@ window.addEventListener('afterprint', () => document.body.classList.remove('bas-
                     const th = Math.max(0, totH - ch);
 
                     if (sStore === 'green_juice') {
-                        weekGjRosterWages[wMon] = (weekGjRosterWages[wMon] || 0) + (totH * cr);
+                        weekGjRosterWages[wMon] = (weekGjRosterWages[wMon] || 0) + shiftPay(totH, cr);
                     } else {
-                        weekRosterTaxWages[wMon] = (weekRosterTaxWages[wMon] || 0) + (th * tr);
+                        weekRosterTaxWages[wMon] = (weekRosterTaxWages[wMon] || 0) + shiftPay(th, tr);
                     }
                 }
             });
@@ -8380,11 +8318,11 @@ window.addEventListener('afterprint', () => document.body.classList.remove('bas-
 
                         if (sStore === 'green_juice') {
                             gjHours += totH;
-                            gjCash += (totH * cr);
+                            gjCash += shiftPay(totH, cr);
                         } else {
                             anaHours += totH;
-                            anaCash += (ch * cr);
-                            anaTax += (th * tr);
+                            anaCash += shiftPay(ch, cr);
+                            anaTax += shiftPay(th, tr);
                         }
                     });
 
@@ -9937,9 +9875,9 @@ window.addEventListener('afterprint', () => document.body.classList.remove('bas-
                         const tHours = Math.max(0, totH - cHours);
 
                         if (sStore === 'green_juice') {
-                            gjDayLabor += (totH * cRate);
+                            gjDayLabor += shiftPay(totH, cRate);
                         } else {
-                            anatolyaDayLabor += (cHours * cRate) + (tHours * tRate);
+                            anatolyaDayLabor += shiftPay(cHours, cRate) + shiftPay(tHours, tRate);
                         }
                     }
                 });
