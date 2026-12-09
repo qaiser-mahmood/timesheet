@@ -249,6 +249,7 @@ test('Epos sync applies every requested range and records a fresh result',async(
 });
 test('a verified report clears the SMS cooldown and scheduled sync reuses it', async () => {
   const w = worker();
+  w.context.supabaseServerFetch = async () => [];
   const page = { title: async () => 'Transactions', context: () => ({ storageState: async () => ({}) }) };
   w.context.getActivePage = async () => page;
   w.context.openReport = async () => 'report';
@@ -260,6 +261,8 @@ test('a verified report clears the SMS cooldown and scheduled sync reuses it', a
 
 test('a failed challenge cools down credential submission without counting skipped runs as failures', async () => {
   const w = worker();
+  w.context.supabaseServerFetch = async () => [{id:1}];
+  let alerts = 0; w.context.sendTelegramMessage = async () => { alerts++; };
   w.context.getActivePage = async () => ({});
   w.context.openReport = async () => 'credentials';
   vm.runInContext('appState.autoLoginRetryAfter = Date.now() + 1800000', w.context);
@@ -267,7 +270,9 @@ test('a failed challenge cools down credential submission without counting skipp
   assert.equal(vm.runInContext('appState.consecutiveFailures', w.context), 0);
   assert.equal(vm.runInContext('appState.isSyncing', w.context), false);
   w.advance(1800001);
-  await assert.rejects(w.context.ensureLoggedIn(), /Configure EPOS_USERNAME/);
+  await w.context.runSync();
+  assert.equal(alerts,1);
+  await assert.rejects(w.context.ensureLoggedIn(), /session is offline/);
 });
 
 test('credential-entry failures expose only a safe message to status, logs and Telegram', async () => {
@@ -286,7 +291,7 @@ test('credential-entry failures expose only a safe message to status, logs and T
     };
     w.context.getActivePage = async () => ({ locator: () => field });
     w.context.openReport = async () => 'credentials';
-    await assert.rejects(w.context.runSync(true, true), { message: safeMessage });
+    await assert.rejects(w.context.ensureLoggedIn(false, true), { message: safeMessage });
     const health = w.routes.find(r => Array.isArray(r.route) && r.route.includes('/health'));
     const res = response();
     await health.handlers[0]({}, res);
@@ -320,12 +325,13 @@ test('Chromium submits an SMS field named code with no explicit type', { skip: p
     return route.fulfill({ contentType: 'text/html', body });
   });
   const w = worker({ env: { TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_CHAT_ID: 'test' } });
+  w.context.supabaseServerFetch = async () => [];
   w.context.getActivePage = async () => page;
   w.context.sendTelegramMessage = async message => {
     if (message.includes('Reply with your code')) vm.runInContext("appState.pending2FACode.resolve('123456')", w.context);
     return { ok: true };
   };
-  assert.equal(await w.context.ensureLoggedIn(), page);
+  assert.equal(await w.context.ensureLoggedIn(false, true), page);
   assert.equal(submitted, true);
   assert.equal(page.url(), reportUrl);
 });
@@ -341,6 +347,7 @@ test('concurrent login callers share one verification challenge, including an im
   };
   const page = { getByRole: () => control, locator: () => control, title: async () => 'Transactions',
     context: () => ({ storageState: async () => ({}) }) };
+  w.context.supabaseServerFetch = async () => [];
   w.context.getActivePage = async () => page;
   w.context.openReport = async () => { reportChecks++; return 'challenge'; };
   w.context.waitForLoginScreen = async (_, phase) => {
@@ -355,7 +362,7 @@ test('concurrent login callers share one verification challenge, including an im
     }
     return { ok: true };
   };
-  const results = await Promise.all([w.context.ensureLoggedIn(), w.context.ensureLoggedIn()]);
+  const results = await Promise.all([w.context.ensureLoggedIn(false, true), w.context.ensureLoggedIn(false, true)]);
   assert.deepEqual(results, [page, page]);
   assert.equal(prompts, 1);
   assert.equal(reportChecks, 1);
@@ -366,10 +373,11 @@ test('an SSO error uses the sign-in portal once and an unverified dashboard neve
   let saves = 0;
   const w = worker({ sessionStore: { save: async () => { saves++; } } });
   const urls = [];
+  w.context.supabaseServerFetch = async () => [];
   w.context.getActivePage = async () => ({ goto: async url => { urls.push(url); } });
   w.context.openReport = async () => 'sso-error';
   w.context.waitForLoginScreen = async () => 'dashboard';
-  await assert.rejects(w.context.ensureLoggedIn(), /did not reach/);
+  await assert.rejects(w.context.ensureLoggedIn(false, true), /did not reach/);
   assert.deepEqual(urls, ['https://www.eposnowhq.com/sso/Auth/SignIn']);
   assert.equal(saves, 0);
 });
@@ -437,7 +445,10 @@ test('scheduled Today sync accepts the Epos empty report without changing stored
   const w = worker();
   w.context.getActivePage = async () => page;
   let requests = 0;
-  w.context.fetch = async () => { requests++; throw new Error('Unexpected worker request'); };
+  w.context.fetch = async (url, options) => {
+    if (url.includes('/epos_offline_alert?') && options.method === 'DELETE') return dbResponse();
+    requests++; throw new Error('Unexpected worker request');
+  };
   const result = await w.context.runSync();
   assert.equal(result.txCount, 0);
   assert.equal(result.days, 0);
@@ -565,7 +576,7 @@ test('Epos aborts without writing when pagination stalls',async()=>{
  const row={eposId:'one',date:'2026-10-25',time:'12:00',hour:'12:00',amount:10,isCash:false,raw:'row'};
  let evaluations=0;
  const page={locator:()=>emptyLocator,waitForTimeout:async()=>{},evaluate:async()=>{
-  evaluations++;if(evaluations===1)return [row];if(evaluations===2)return true;return 'one';
+  evaluations++;if(evaluations===1)return [row];if(evaluations===3)return true;return 'one';
  }};
  await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false),/pagination did not advance/);
  assert.equal(writes,0);
@@ -708,9 +719,10 @@ test('Epos multi-page pagination advances and collects all transactions across p
   evaluate:async()=>{
    evaluations++;
    if(evaluations===1)return [row1]; // Page 1 rows
-   if(evaluations===2)return true;   // Next clicked
-   if(evaluations===3)return 'tx2';  // Next page row loaded (advancement confirmed)
-   if(evaluations===4)return [row2]; // Page 2 rows
+   if(evaluations===2)return 'initial';
+   if(evaluations===3)return true;   // Next clicked
+   if(evaluations===4)return 'tx2';  // Next page row loaded (advancement confirmed)
+   if(evaluations===5)return [row2]; // Page 2 rows
    return false;                     // Next button disabled (final page)
   }
  };
@@ -724,7 +736,7 @@ test('Epos multi-page pagination advances and collects all transactions across p
  assert.equal(result.daysBatch[0].cashSales,55);
 });
 
-test('Epos pagination saves all scraped rows when encountering 0 new rows on subsequent page',async()=>{
+test('Epos rejects repeated transaction pages without saving partial sales',async()=>{
  const w=worker();let writes=0,evaluations=0;
  w.context.fetch=async()=>{writes++;return dbResponse();};
  const emptyLocator={first(){return this;},count:async()=>0};
@@ -735,15 +747,32 @@ test('Epos pagination saves all scraped rows when encountering 0 new rows on sub
   evaluate:async()=>{
    evaluations++;
    if(evaluations===1)return [row1]; // Page 1 rows
-   if(evaluations===2)return true;   // Next clicked
-   if(evaluations===3)return 'tx1-repeat'; // DOM changed
-   if(evaluations===4)return [row1]; // Page 2 returns same row1 (0 new rows added)
+   if(evaluations===2)return 'initial';
+   if(evaluations===3)return true;   // Next clicked
+   if(evaluations===4)return 'tx1-repeat'; // DOM changed
+   if(evaluations===5)return [row1]; // Page 2 returns same row1 (0 new rows added)
    return false;
   }
  };
+ await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false),/repeated/);
+ assert.equal(writes,0);
+});
+
+test('pagination ignores unrelated arrows and detects appended transaction rows', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium} = require('../epos-sync-worker/node_modules/playwright');
+ const browser = await chromium.launch();
+ t.after(() => browser.close());
+ const page = await browser.newPage();
+ await page.setContent(`<button aria-label="Next month" onclick="window.wrong=true">Next</button>
+  <table><tbody><tr data-id="first"><td>2026-12-06 10:10 $10.00 Card</td></tr></tbody></table>
+  <button id="more">Load more transactions</button>`);
+ await page.evaluate(() => document.querySelector('#more').onclick = () => {
+   document.querySelector('tbody').insertAdjacentHTML('beforeend','<tr data-id="second"><td>2026-12-06 12:30 $15.00 Cash</td></tr>');
+   document.querySelector('#more').remove();
+ });
+ const w=worker(); w.context.fetch=async()=>dbResponse();
  const result=await w.context.scrapeAndSaveCurrentPage(page,'test',false);
- assert.equal(writes,2);
- assert.equal(result.totalTx,1);
- assert.equal(result.daysBatch.length,1);
- assert.equal(result.daysBatch[0].totalSales,60);
+ assert.equal(result.totalTx,2);
+ assert.equal(result.daysBatch[0].totalSales,25);
+ assert.equal(await page.evaluate(()=>Boolean(window.wrong)),false);
 });

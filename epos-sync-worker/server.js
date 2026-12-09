@@ -1490,7 +1490,7 @@ async function pollTelegram() {
         } else if (cmd === '/pause' || cmd === '/stop') {
           appState.isPaused = true;
           await sendTelegramMessage(
-            `⏸️ *Sync & Auto-Login PAUSED*\n\n` +
+            `⏸️ *Scheduled Sync PAUSED*\n\n` +
             `• Background scraping and automatic 2FA prompts are stopped.\n` +
             `• No further SMS messages will be triggered.\n\n` +
             `Type */resume* whenever you want to restart automatic sync, or */login* to log in manually.`
@@ -1498,7 +1498,7 @@ async function pollTelegram() {
         } else if (cmd === '/resume') {
           appState.isPaused = false;
           appState.autoLoginRetryAfter = 0;
-          await sendTelegramMessage(`▶️ *Sync & Auto-Login RESUMED*\n\nAutomatic schedule is active.`);
+          await sendTelegramMessage(`▶️ *Scheduled Sync RESUMED*\n\nAutomatic schedule is active.`);
         } else if (cmd === '/status') {
           const { hour, minute, formatted } = getLocalTimeParts();
           const isOperating = (hour >= OPERATING_START_HOUR && hour < OPERATING_END_HOUR) || (hour === OPERATING_END_HOUR && minute === 0);
@@ -1744,12 +1744,7 @@ async function loginToReport(force, isManual) {
 
     if (screen !== 'report') {
       appState.isAuthenticated = false;
-      const remaining = appState.autoLoginRetryAfter - Date.now();
-      if (!isManual && remaining > 0) {
-        const err = new Error(`Waiting ${Math.ceil(remaining / 60000)}m before another automatic login attempt.`);
-        err.code = 'EPOS_LOGIN_COOLDOWN';
-        throw err;
-      }
+      if (!isManual) throw new Error('Epos session is offline. Send /login to reconnect.');
     }
     if (screen === 'sso-error' && !force) {
       await page.goto(SSO_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -1824,14 +1819,17 @@ async function loginToReport(force, isManual) {
     appState.autoLoginRetryAfter = 0;
     appState.pageTitle = await page.title();
     await sessionStore.save(await page.context().storageState());
+    if (isManual || appState.offlineNotified !== false) {
+      await supabaseServerFetch('epos_offline_alert?id=eq.1', { method: 'DELETE' });
+      appState.offlineNotified = false;
+    }
     if (force || completedLogin) await sendTelegramMessage('Logged in to Epos Now. The transactions report is ready.');
     return page;
   } catch (err) {
     appState.isAuthenticated = false;
-    if (err.code !== 'EPOS_LOGIN_COOLDOWN') {
-      appState.lastError = err.message;
-      console.warn('[Login]', err.message);
-    }
+    appState.lastError = err.message;
+    console.warn('[Login]', err.message);
+    if (!isManual) err.code = 'EPOS_OFFLINE';
     throw err;
   }
 }
@@ -2308,19 +2306,27 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     console.log(`[EposScrape] Page ${pageNum}: found ${pageRows.length} rows, added ${addedThisPage} new (total: ${allTxList.length})`);
 
     if (addedThisPage === 0 && pageNum > 1) {
-      console.log(`[EposScrape] Page ${pageNum}: no new transactions after advancing. Finishing pagination.`);
-      break;
+      throw new Error('Epos repeated a transaction page. Partial sales were not saved.');
     }
 
     // Click Next Page button via DOM (checks all MUI TablePagination, DataGrid and bookmarklet button patterns)
-    const firstRowBefore = pageRows[0] ? (pageRows[0].eposId || (pageRows[0].raw || '').replace(/\s+/g, ' ').trim().slice(0, 80)) : '';
-    const nextClicked = await page.evaluate(() => {
+    const snapshot = () => Array.from(document.querySelectorAll('.MuiDataGrid-row, tr[data-id], [role="row"], tbody tr'),
+      row => [row.getAttribute('data-id'), row.innerText].join('|')).join('\n');
+    const rowsBefore = await page.evaluate(snapshot);
+    const nextClicked = await page.evaluate(parsedRows => {
       function isUsable(btn) {
-        if (!btn) return false;
+        if (!btn || !btn.getClientRects().length) return false;
         if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
         if (btn.classList && (btn.classList.contains('Mui-disabled') || btn.classList.contains('disabled'))) return false;
         return true;
       }
+
+      const label = document.querySelector('.MuiTablePagination-displayedRows')?.textContent || '';
+      const range = label.replace(/,/g, '').match(/(\d+)\s*[-–]\s*(\d+)\s+of\s+(\d+)/i);
+      if (range && parsedRows < Number(range[2]) - Number(range[1]) + 1) {
+        throw new Error('Epos displayed more transactions than could be read. Partial sales were not saved.');
+      }
+      if (range && Number(range[2]) >= Number(range[3])) return false;
 
       // 1. Text buttons: load more / show more / more transactions
       const allBtns = Array.from(document.querySelectorAll('button, a[role="button"], div[role="button"], [class*="button" i], [class*="btn" i]'));
@@ -2344,10 +2350,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         'button[title="Next page"]',
         'button[aria-label*="next page" i]',
         'button[title*="next page" i]',
-        'button[aria-label*="next" i]',
-        'button[title*="next" i]',
-        '.MuiTablePagination-actions button:last-child',
-        '.MuiDataGrid-footerContainer button:last-child'
+        '.MuiTablePagination-actions button:has(svg[data-testid="KeyboardArrowRightIcon"])'
       ];
 
       for (let s = 0; s < nextSelectors.length; s++) {
@@ -2361,19 +2364,9 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         } catch (_) {}
       }
 
-      // 3. Right arrow SVG icons inside buttons
-      const rightIcons = document.querySelectorAll('svg[data-testid="KeyboardArrowRightIcon"], svg[data-testid="NavigateNextIcon"], svg[data-testid*="Right" i]');
-      for (let j = 0; j < rightIcons.length; j++) {
-        const arrowBtn = rightIcons[j].closest('button, [role="button"]');
-        if (isUsable(arrowBtn)) {
-          arrowBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-          arrowBtn.click();
-          return true;
-        }
-      }
-
+      if (range) throw new Error('Epos reports more transactions but its next-page control is unavailable. Partial sales were not saved.');
       return false;
-    });
+    }, pageRows.length);
 
     if (!nextClicked) {
       console.log('[EposScrape] Next page button is disabled or not found. Reached final page.');
@@ -2384,21 +2377,8 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     let changed = false;
     for (let w = 0; w < 24; w++) {
       await page.waitForTimeout(350);
-      const newFirstRow = await page.evaluate(() => {
-        const rows = document.querySelectorAll('.MuiDataGrid-row, .MuiTableBody-root tr, table tbody tr, tbody tr');
-        for (let i = 0; i < rows.length; i++) {
-          const r = rows[i];
-          const txt = (r.innerText || r.textContent || '').replace(/\s+/g, ' ').trim();
-          if (!txt || txt.toLowerCase().includes('transaction report')) continue;
-          if (/\d/.test(txt)) {
-            const did = r.getAttribute('data-id');
-            if (did) return did;
-            return txt.slice(0, 80);
-          }
-        }
-        return '';
-      });
-      if (newFirstRow && newFirstRow !== firstRowBefore) {
+      const rowsAfter = await page.evaluate(snapshot);
+      if (rowsAfter && rowsAfter !== rowsBefore) {
         changed = true;
         break;
       }
@@ -2617,6 +2597,12 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
     return;
   }
 
+  // Once the session is known to be offline, only an explicit login can resume it.
+  if (appState.offlineNotified) {
+    if (isManual) throw new Error('Epos session is offline. Send /login to reconnect.');
+    return;
+  }
+
   if (appState.isSyncing || filteringReport || resettingBrowser) {
     if (isManual) throw new Error('Another browser operation is in progress.');
     console.log('Browser is busy. Skipping scheduled sync.');
@@ -2626,7 +2612,7 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
 
   try {
     console.log(`\n============================\nStarting sync run at ${new Date().toISOString()}...\nMode: Today's Live Sales\n============================`);
-    const page = await ensureLoggedIn(false, isManual);
+    const page = await ensureLoggedIn(false, false);
 
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(new Date());
     const ranges = splitDateRangeIntoChunks(from || today, to || today, 31);
@@ -2673,16 +2659,22 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
     }
     return appState.lastSyncResult;
   } catch (err) {
-    if (!isManual && err.code === 'EPOS_LOGIN_COOLDOWN') {
-      console.log('[Sync] ' + err.message);
+    if (err.code === 'EPOS_OFFLINE') {
+      appState.lastError = err.message;
+      if (!appState.offlineNotified) {
+        const inserted = await supabaseServerFetch('epos_offline_alert?on_conflict=id', {
+          method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+          body: JSON.stringify({ id: 1 })
+        });
+        appState.offlineNotified = true;
+        if (inserted?.length) await sendTelegramMessage('Epos sync is offline. Send /login when you want to reconnect.');
+      }
+      if (isManual) throw err;
       return;
     }
     appState.consecutiveFailures++;
     appState.lastError = err.message;
     console.error('Sync failed:', err);
-    if (notifyTelegram || (appState.consecutiveFailures > 0 && appState.consecutiveFailures % 3 === 0)) {
-      await sendTelegramMessage(`⚠️ *Epos Sync Error*: ${err.message}`);
-    }
     throw err;
   } finally {
     appState.isSyncing = false;
@@ -2795,13 +2787,5 @@ app.listen(PORT, '0.0.0.0', () => {
   // Start Telegram polling
   pollTelegram();
 
-  // Send boot notification
-  sendTelegramMessage(
-    `🚀 *Epos Now Sync Worker Online*\n\n` +
-    `• Operating Hours: 9:00 AM – 8:00 PM\n` +
-    `• Peak Hours: 11:00 AM – 3:00 PM (every 5 min)\n` +
-    `• Off-Peak: every 15 min\n` +
-    `• Overnight (8:00 PM – 9:00 AM): Scraping paused, keep-alive active.\n\n` +
-    `Type /status to check worker status.`
-  ).catch(console.error);
+
 });
