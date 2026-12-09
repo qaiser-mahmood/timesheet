@@ -445,7 +445,10 @@ test('scheduled Today sync accepts the Epos empty report without changing stored
   const w = worker();
   w.context.getActivePage = async () => page;
   let requests = 0;
-  w.context.fetch = async () => { requests++; throw new Error('Unexpected worker request'); };
+  w.context.fetch = async (url, options) => {
+    if (url.includes('/epos_offline_alert?') && options.method === 'DELETE') return dbResponse();
+    requests++; throw new Error('Unexpected worker request');
+  };
   const result = await w.context.runSync();
   assert.equal(result.txCount, 0);
   assert.equal(result.days, 0);
@@ -753,4 +756,23 @@ test('Epos rejects repeated transaction pages without saving partial sales',asyn
  };
  await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false),/repeated/);
  assert.equal(writes,0);
+});
+
+test('pagination ignores unrelated arrows and detects appended transaction rows', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium} = require('../epos-sync-worker/node_modules/playwright');
+ const browser = await chromium.launch();
+ t.after(() => browser.close());
+ const page = await browser.newPage();
+ await page.setContent(`<button aria-label="Next month" onclick="window.wrong=true">Next</button>
+  <table><tbody><tr data-id="first"><td>2026-12-06 10:10 $10.00 Card</td></tr></tbody></table>
+  <button id="more">Load more transactions</button>`);
+ await page.evaluate(() => document.querySelector('#more').onclick = () => {
+   document.querySelector('tbody').insertAdjacentHTML('beforeend','<tr data-id="second"><td>2026-12-06 12:30 $15.00 Cash</td></tr>');
+   document.querySelector('#more').remove();
+ });
+ const w=worker(); w.context.fetch=async()=>dbResponse();
+ const result=await w.context.scrapeAndSaveCurrentPage(page,'test',false);
+ assert.equal(result.totalTx,2);
+ assert.equal(result.daysBatch[0].totalSales,25);
+ assert.equal(await page.evaluate(()=>Boolean(window.wrong)),false);
 });

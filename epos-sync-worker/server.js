@@ -2313,7 +2313,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     const snapshot = () => Array.from(document.querySelectorAll('.MuiDataGrid-row, tr[data-id], [role="row"], tbody tr'),
       row => [row.getAttribute('data-id'), row.innerText].join('|')).join('\n');
     const rowsBefore = await page.evaluate(snapshot);
-    const nextClicked = await page.evaluate(() => {
+    const nextClicked = await page.evaluate(parsedRows => {
       function isUsable(btn) {
         if (!btn || !btn.getClientRects().length) return false;
         if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
@@ -2323,6 +2323,9 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
 
       const label = document.querySelector('.MuiTablePagination-displayedRows')?.textContent || '';
       const range = label.replace(/,/g, '').match(/(\d+)\s*[-–]\s*(\d+)\s+of\s+(\d+)/i);
+      if (range && parsedRows < Number(range[2]) - Number(range[1]) + 1) {
+        throw new Error('Epos displayed more transactions than could be read. Partial sales were not saved.');
+      }
       if (range && Number(range[2]) >= Number(range[3])) return false;
 
       // 1. Text buttons: load more / show more / more transactions
@@ -2363,7 +2366,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
 
       if (range) throw new Error('Epos reports more transactions but its next-page control is unavailable. Partial sales were not saved.');
       return false;
-    });
+    }, pageRows.length);
 
     if (!nextClicked) {
       console.log('[EposScrape] Next page button is disabled or not found. Reached final page.');
