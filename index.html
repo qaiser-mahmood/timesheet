@@ -3572,6 +3572,7 @@
         function handleEposCsvFileSelect(event) {
             const file = event.target.files[0];
             if (!file) return;
+            event.target.value = '';
 
             const statusEl = document.getElementById('csvUploadStatus');
             if (statusEl) {
@@ -3595,41 +3596,47 @@
             reader.readAsText(file);
         }
 
-        function splitCsvRow(row) {
-            let results = [];
-            let cur = '';
-            let inQuotes = false;
-            for (let i = 0; i < row.length; i++) {
-                let c = row[i];
-                if (c === '"') {
-                    inQuotes = !inQuotes;
-                } else if (c === ',' && !inQuotes) {
-                    results.push(cur.trim());
-                    cur = '';
-                } else {
-                    cur += c;
-                }
+        function readEposCsvRecords(text) {
+            const records = [];
+            let row = [], field = '', quoted = false;
+            function finishRow() {
+                row.push(field.trim());
+                if (row.some(value => value.length)) records.push(row);
+                row = [];
+                field = '';
             }
-            results.push(cur.trim());
-            return results;
+            text = text.replace(/^\uFEFF/, '');
+            for (let i = 0; i < text.length; i++) {
+                const ch = text[i];
+                if (ch === '"') {
+                    if (quoted && text[i + 1] === '"') { field += '"'; i++; }
+                    else quoted = !quoted;
+                } else if (!quoted && ch === ',') {
+                    row.push(field.trim());
+                    field = '';
+                } else if (!quoted && (ch === '\r' || ch === '\n')) {
+                    if (ch === '\r' && text[i + 1] === '\n') i++;
+                    finishRow();
+                } else field += ch;
+            }
+            if (quoted) throw new Error('CSV contains an unclosed quoted field.');
+            finishRow();
+            return records;
         }
 
         async function parseEposCsvAndSave(csvText) {
             const statusEl = document.getElementById('csvUploadStatus');
-            const lines = csvText.split(/\\r?\\n/).filter(line => line.trim().length > 0);
-            if (lines.length < 2) {
-                throw new Error("CSV file is empty or has only one row.");
-            }
-
-            const headers = splitCsvRow(lines[0]).map(h => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+            const records = readEposCsvRecords(csvText);
+            if (records.length < 2) throw new Error("CSV needs a header and at least one transaction.");
+            const headers = records[0].map(h => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
             let dateIdx = headers.findIndex(h => h.includes('date') || h.includes('time') || h.includes('created'));
             let amtIdx = headers.findIndex(h => h.includes('total') || h.includes('amount') || h.includes('net') || h.includes('gross') || h.includes('subtotal'));
             let payIdx = headers.findIndex(h => h.includes('payment') || h.includes('tender') || h.includes('method') || h.includes('type'));
 
             let daysMap = {}; // isoDate -> { totalSales: 0, cardSales: 0, cashSales: 0, hourly: {}, count: 0 }
 
-            for (let i = 1; i < lines.length; i++) {
-                const cols = splitCsvRow(lines[i]);
+            for (let i = 1; i < records.length; i++) {
+                const cols = records[i];
                 let dateStr = dateIdx !== -1 ? cols[dateIdx] : '';
                 let amtStr = amtIdx !== -1 ? cols[amtIdx] : '';
 
@@ -3643,9 +3650,10 @@
                     }
                 }
 
-                if (!dateStr || !amtStr) continue;
-
-                let cleanAmt = parseFloat(amtStr.replace(/[^0-9.-]+/g, '')) || 0;
+                if (!dateStr || !amtStr) throw new Error(`Missing date or amount in CSV record ${i + 1}.`);
+                const numericAmount = amtStr.replace(/[$£€,\s]/g, '');
+                const cleanAmt = Number(numericAmount);
+                if (!numericAmount || !Number.isFinite(cleanAmt)) throw new Error(`Invalid amount in CSV record ${i + 1}.`);
 
                 // Determine if this transaction was paid by Cash or Card
                 let isCash = false;
@@ -3669,7 +3677,7 @@
                     isoDate = `${year}-${month}-${day}`;
                 }
 
-                if (!isoDate) continue;
+                if (!isoDate) throw new Error(`Invalid date in CSV record ${i + 1}.`);
 
                 let hour = null;
                 const tm = dateStr.match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*([AaPp][Mm])?/);
@@ -3690,11 +3698,19 @@
                     let hKey = hour.toString().padStart(2, '0') + ':00';
                     daysMap[isoDate].hourly[hKey] = (daysMap[isoDate].hourly[hKey] || 0) + cleanAmt;
                 }
-                if (isCash) {
-                    daysMap[isoDate].cashSales += cleanAmt;
-                } else {
-                    daysMap[isoDate].cardSales += cleanAmt;
+                let cashAmount = isCash ? cleanAmt : 0;
+                const method = cols[payIdx] || '';
+                if (/\bcash\b/i.test(method) && /\b(?:card|eftpos|visa|mastercard)\b/i.test(method)) {
+                    const input = prompt(`Split payment on ${dateStr} for $${cleanAmt.toFixed(2)}. Enter the cash portion from the receipt; the remainder will be recorded as card.`);
+                    if (input === null) throw new Error('Import cancelled before saving sales.');
+                    const value = input.trim();
+                    cashAmount = Number(value);
+                    if (!/^-?\d+(?:\.\d{1,2})?$/.test(value) || cashAmount < Math.min(0,cleanAmt) || cashAmount > Math.max(0,cleanAmt)) {
+                        throw new Error(`Invalid cash portion for ${dateStr}. No sales were saved.`);
+                    }
                 }
+                daysMap[isoDate].cashSales += cashAmount;
+                daysMap[isoDate].cardSales += cleanAmt - cashAmount;
                 daysMap[isoDate].totalSales += cleanAmt;
                 daysMap[isoDate].count++;
             }
