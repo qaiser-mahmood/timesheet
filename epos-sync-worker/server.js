@@ -2320,73 +2320,40 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       throw new Error('Epos repeated a transaction page. Partial sales were not saved.');
     }
 
-    // Click Next Page button via DOM (checks all MUI TablePagination, DataGrid and bookmarklet button patterns)
-    const snapshot = () => Array.from(document.querySelectorAll('.MuiDataGrid-row, tr[data-id], [role="row"], tbody tr'),
-      row => [row.getAttribute('data-id'), row.innerText].join('|')).join('\n');
+    const snapshot = () => Array.from(document.querySelectorAll('.MuiDataGrid-row, tr[data-id], [role="row"], tbody tr'))
+      .filter(row => /\d/.test(row.innerText || '') && !row.querySelector?.('[role="columnheader"], th'))
+      .map(row => [row.getAttribute('data-id'), row.innerText].join('|')).join('\n');
     const rowsBefore = await page.evaluate(snapshot);
-    const nextClicked = await page.evaluate(parsedRows => {
-      function isUsable(btn) {
-        if (!btn || !btn.getClientRects().length) return false;
-        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
-        if (btn.classList && (btn.classList.contains('Mui-disabled') || btn.classList.contains('disabled'))) return false;
-        return true;
+    const navigation = await page.evaluate(parsedRows => {
+      const visible = el => el.getClientRects().length > 0;
+      const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(visible);
+      const footer = Array.from(document.querySelectorAll('.MuiTablePagination-root, .MuiDataGrid-footerContainer')).find(visible);
+      const label = footer?.innerText || document.querySelector('.MuiTablePagination-displayedRows')?.textContent || '';
+      const range = label.replace(/,/g, '').match(/(\d+)\s*[-–—]\s*(\d+)\s+(?:of|\/)\s*(\d+)/i);
+      const rangeText = range ? range[0] : 'unknown range';
+      if (range && parsedRows !== Number(range[2]) - Number(range[1]) + 1) {
+        throw new Error(`Epos displayed ${rangeText}, but ${parsedRows} transactions were readable. Partial sales were not saved.`);
       }
-
-      const label = document.querySelector('.MuiTablePagination-displayedRows')?.textContent || '';
-      const range = label.replace(/,/g, '').match(/(\d+)\s*[-–]\s*(\d+)\s+of\s+(\d+)/i);
-      if (range && parsedRows < Number(range[2]) - Number(range[1]) + 1) {
-        throw new Error(`Epos displayed rows ${range[1]}–${range[2]} of ${range[3]}, but only ${parsedRows} transactions were readable. Partial sales were not saved.`);
+      if (range && Number(range[2]) >= Number(range[3])) return null;
+      const names = el => [el.getAttribute('aria-label'), el.title, el.innerText].filter(Boolean);
+      const next = btn => names(btn).some(name => /^(?:go to (?:the )?)?next(?: page)?$/i.test(name.trim())) ||
+        (footer?.contains(btn) && btn.querySelector('svg[data-testid="KeyboardArrowRightIcon"], svg[data-testid="NavigateNextIcon"]'));
+      const control = buttons.find(b => footer?.contains(b) && next(b)) ||
+        buttons.find(b => names(b).some(n => /^(?:go to (?:the )?)?next page$/i.test(n.trim()))) ||
+        (!footer && buttons.find(b => names(b).some(n => /^(?:load|show) more(?: transactions)?$|^more transactions$/i.test(n.trim()))));
+      if (!control || control.disabled || control.getAttribute('aria-disabled') === 'true') {
+        if (range) throw new Error(`Epos shows more transactions after ${rangeText} but Next is unavailable. Partial sales were not saved.`);
+        return null;
       }
-      if (range && Number(range[2]) >= Number(range[3])) return false;
-
-      // 1. Text buttons: load more / show more / more transactions
-      const allBtns = Array.from(document.querySelectorAll('button, a[role="button"], div[role="button"], [class*="button" i], [class*="btn" i]'));
-      for (let i = 0; i < allBtns.length; i++) {
-        const b = allBtns[i];
-        const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
-        if (txt.includes('more transaction') || txt.includes('load more') || txt.includes('show more') || (txt.includes('more') && txt.includes('tx'))) {
-          if (isUsable(b)) {
-            b.scrollIntoView({ behavior: 'instant', block: 'center' });
-            b.click();
-            return true;
-          }
-        }
-      }
-
-      // 2. Comprehensive selectors for Next Page button
-      const nextSelectors = [
-        'button[aria-label="Go to next page"]',
-        'button[aria-label="Next page"]',
-        'button[title="Go to next page"]',
-        'button[title="Next page"]',
-        'button[aria-label*="next page" i]',
-        'button[title*="next page" i]',
-        '.MuiTablePagination-actions button:has(svg[data-testid="KeyboardArrowRightIcon"])'
-      ];
-
-      for (let s = 0; s < nextSelectors.length; s++) {
-        try {
-          const btn = document.querySelector(nextSelectors[s]);
-          if (isUsable(btn)) {
-            btn.scrollIntoView({ behavior: 'instant', block: 'center' });
-            btn.click();
-            return true;
-          }
-        } catch (_) {}
-      }
-
-      if (range) throw new Error('Epos reports more transactions but its next-page control is unavailable. Partial sales were not saved.');
-      return false;
+      control.setAttribute('data-epos-sync-next', 'active');
+      return {rangeText};
     }, pageRows.length);
-
-    if (!nextClicked) {
-      console.log('[EposScrape] Next page button is disabled or not found. Reached final page.');
-      break;
-    }
-
-    // Wait for next page to load (up to 8.4s)
+    if (!navigation) break;
+    const button = page.locator('[data-epos-sync-next="active"]').first();
+    await button.click({timeout:10000});
+    await page.evaluate(() => document.querySelector('[data-epos-sync-next="active"]')?.removeAttribute('data-epos-sync-next'));
     let changed = false;
-    for (let w = 0; w < 24; w++) {
+    for (let w = 0; w < 80; w++) {
       await page.waitForTimeout(350);
       const rowsAfter = await page.evaluate(snapshot);
       if (rowsAfter && rowsAfter !== rowsBefore) {
@@ -2394,7 +2361,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         break;
       }
     }
-    if (!changed) throw new Error('Epos pagination did not advance. Partial sales were not saved.');
+    if (!changed) throw new Error(`Epos pagination did not advance from ${navigation.rangeText} after a Next click (${pageRows.length} readable rows). Partial sales were not saved.`);
     if (pageNum === maxPages) throw new Error('Epos pagination limit reached. Partial sales were not saved.');
     await page.waitForTimeout(200);
   }

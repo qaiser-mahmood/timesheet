@@ -78,7 +78,7 @@ test('sync keeps the report page size and saves all fifteen transactions across 
  const browser=await chromium.launch();
  t.after(()=>browser.close());
  const page=await browser.newPage();
- await page.setContent('<table><tbody></tbody></table><div class="MuiTablePagination-root"><select aria-label="rows per page"><option>10</option><option>100</option></select><span class="MuiTablePagination-displayedRows"></span><button aria-label="Next page">Next</button></div>');
+ await page.setContent('<button id="decoy">Show more</button><table><tbody></tbody></table><div class="MuiTablePagination-root"><select aria-label="rows per page"><option>10</option><option>100</option></select><span class="MuiTablePagination-displayedRows"></span><button aria-label="Next page">Next</button></div>');
  await page.evaluate(()=>{
   function render(start,end){
    document.querySelector('tbody').innerHTML=Array.from({length:end-start+1},(_,i)=>
@@ -86,7 +86,7 @@ test('sync keeps the report page size and saves all fifteen transactions across 
    document.querySelector('span').textContent=start+'–'+end+' of 15';
   }
   render(1,10);
-  document.querySelector('button').onclick=()=>render(11,15);
+  document.querySelector('[aria-label="Next page"]').onclick=e=>{if(e.isTrusted) render(11,15);};
  });
  const w=worker();w.context.fetch=async()=>dbResponse();
  const result=await w.context.scrapeAndSaveCurrentPage(page,'test',false);
@@ -616,7 +616,7 @@ test('BAS worksheet excludes cash, includes delivery sales and uses actual payro
 test('Epos aborts without writing when pagination stalls',async()=>{
  const w=worker();let writes=0;
  w.context.fetch=async()=>{writes++;return dbResponse();};
- const emptyLocator={first(){return this;},count:async()=>0};
+ const emptyLocator={first(){return this;},count:async()=>0,click:async()=>{}};
  const row={eposId:'one',date:'2026-10-25',time:'12:00',hour:'12:00',amount:10,isCash:false,raw:'row'};
  let evaluations=0;
  const page={locator:()=>emptyLocator,waitForTimeout:async()=>{},evaluate:async()=>{
@@ -628,7 +628,7 @@ test('Epos aborts without writing when pagination stalls',async()=>{
 test('Epos rejects out-of-range transactions before database writes',async()=>{
  const w=worker();let writes=0,evaluations=0;
  w.context.fetch=async()=>{writes++;return dbResponse();};
- const emptyLocator={first(){return this;},count:async()=>0};
+ const emptyLocator={first(){return this;},count:async()=>0,click:async()=>{}};
  const row={eposId:'one',date:'2026-10-25',time:'12:00',hour:'12:00',amount:10,isCash:false,raw:'row'};
  const page={locator:()=>emptyLocator,waitForTimeout:async()=>{},evaluate:async()=>++evaluations===1?[row]:false};
  await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false,'2026-09-01','2026-09-30'),/outside the selected range/);
@@ -637,7 +637,7 @@ test('Epos rejects out-of-range transactions before database writes',async()=>{
 test('Epos database write failures cannot be reported as success',async()=>{
  const w=worker();let evaluations=0;
  w.context.fetch=async()=>dbResponse([],false);
- const emptyLocator={first(){return this;},count:async()=>0};
+ const emptyLocator={first(){return this;},count:async()=>0,click:async()=>{}};
  const row={eposId:'one',date:'2026-10-25',time:'12:00',hour:'12:00',amount:10,isCash:false,raw:'row'};
  const page={locator:()=>emptyLocator,waitForTimeout:async()=>{},evaluate:async()=>++evaluations===1?[row]:false};
  await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false),/Sales database write failed/);
@@ -723,7 +723,7 @@ test('today sync recovers and applies date filter when page was left on an old d
 test('Epos preserves in-range transactions and prunes trailing out-of-range rows',async()=>{
  const w=worker();let writes=0,evaluations=0;
  w.context.fetch=async()=>{writes++;return dbResponse();};
- const emptyLocator={first(){return this;},count:async()=>0};
+ const emptyLocator={first(){return this;},count:async()=>0,click:async()=>{}};
  const rowToday={eposId:'one',date:'2026-11-14',time:'22:30',hour:'22:00',amount:50,isCash:false,raw:'row1'};
  const rowYesterday={eposId:'two',date:'2026-11-13',time:'23:55',hour:'23:00',amount:20,isCash:false,raw:'row2'};
  const page={locator:()=>emptyLocator,waitForTimeout:async()=>{},evaluate:async()=>++evaluations===1?[rowToday,rowYesterday]:false};
@@ -754,7 +754,7 @@ test('Epos date parser correctly parses word-month dates with hours and slash da
 test('Epos multi-page pagination advances and collects all transactions across pages',async()=>{
  const w=worker();let writes=0,evaluations=0;
  w.context.fetch=async()=>{writes++;return dbResponse();};
- const emptyLocator={first(){return this;},count:async()=>0};
+ const emptyLocator={first(){return this;},count:async()=>0,click:async()=>{}};
  const row1={eposId:'tx1',date:'2026-11-15',time:'10:00',hour:'10:00',amount:45,isCash:false,raw:'row1'};
  const row2={eposId:'tx2',date:'2026-11-15',time:'11:30',hour:'11:00',amount:55,isCash:true,raw:'row2'};
  const page={
@@ -765,8 +765,8 @@ test('Epos multi-page pagination advances and collects all transactions across p
    if(evaluations===1)return [row1]; // Page 1 rows
    if(evaluations===2)return 'initial';
    if(evaluations===3)return true;   // Next clicked
-   if(evaluations===4)return 'tx2';  // Next page row loaded (advancement confirmed)
-   if(evaluations===5)return [row2]; // Page 2 rows
+   if(evaluations===5)return 'tx2';  // Next page row loaded (advancement confirmed)
+   if(evaluations===6)return [row2]; // Page 2 rows
    return false;                     // Next button disabled (final page)
   }
  };
@@ -783,7 +783,7 @@ test('Epos multi-page pagination advances and collects all transactions across p
 test('Epos rejects repeated transaction pages without saving partial sales',async()=>{
  const w=worker();let writes=0,evaluations=0;
  w.context.fetch=async()=>{writes++;return dbResponse();};
- const emptyLocator={first(){return this;},count:async()=>0};
+ const emptyLocator={first(){return this;},count:async()=>0,click:async()=>{}};
  const row1={eposId:'tx1',date:'2026-11-16',time:'10:00',hour:'10:00',amount:60,isCash:false,raw:'row1'};
  const page={
   locator:()=>emptyLocator,
@@ -793,8 +793,8 @@ test('Epos rejects repeated transaction pages without saving partial sales',asyn
    if(evaluations===1)return [row1]; // Page 1 rows
    if(evaluations===2)return 'initial';
    if(evaluations===3)return true;   // Next clicked
-   if(evaluations===4)return 'tx1-repeat'; // DOM changed
-   if(evaluations===5)return [row1]; // Page 2 returns same row1 (0 new rows added)
+   if(evaluations===5)return 'tx1-repeat'; // DOM changed
+   if(evaluations===6)return [row1]; // Page 2 returns same row1 (0 new rows added)
    return false;
   }
  };
