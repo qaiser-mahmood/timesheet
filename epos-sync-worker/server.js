@@ -1785,7 +1785,14 @@ async function loginToReport(force, isManual) {
 
     if (screen !== 'report') {
       appState.isAuthenticated = false;
-      if (!isManual) throw new Error('Epos session is offline. Send /login to reconnect.');
+      if (!isManual) {
+        if (['credentials', 'challenge', 'credentials-rejected', 'code-rejected'].includes(screen)) {
+          const error = new Error('Epos requires sign-in. Send /login in Telegram, then sync again.');
+          error.code = 'EPOS_OFFLINE';
+          throw error;
+        }
+        throw new Error('Epos did not open the transactions report. Please retry the sync.');
+      }
     }
     if (screen === 'sso-error' && !force) {
       await page.goto(SSO_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -1870,7 +1877,6 @@ async function loginToReport(force, isManual) {
     appState.isAuthenticated = false;
     appState.lastError = err.message;
     console.warn('[Login]', err.message);
-    if (!isManual) err.code = 'EPOS_OFFLINE';
     throw err;
   }
 }
@@ -2638,13 +2644,10 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
     return;
   }
 
-  // Once the session is known to be offline, only an explicit login can resume it.
-  if (appState.offlineNotified) {
-    if (isManual) throw new Error('Epos session is offline. Send /login to reconnect.');
-    return;
-  }
+  // A requested sync may recheck the saved session without starting a login.
+  if (appState.offlineNotified && !isManual) return;
 
-  if (appState.isSyncing || filteringReport || resettingBrowser) {
+  if (appState.isSyncing || appState.isLoggingIn || filteringReport || resettingBrowser) {
     if (isManual) throw new Error('Another browser operation is in progress.');
     console.log('Browser is busy. Skipping scheduled sync.');
     return;
@@ -2653,7 +2656,13 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
 
   try {
     console.log(`\n============================\nStarting sync run at ${new Date().toISOString()}...\nMode: Today's Live Sales\n============================`);
-    const page = await ensureLoggedIn(false, false);
+    let page;
+    try {
+      page = await ensureLoggedIn(false, false);
+    } catch (err) {
+      if (!/target page, context or browser has been closed|browser (?:has )?disconnected/i.test(err.message)) throw err;
+      page = await ensureLoggedIn(false, false);
+    }
 
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(new Date());
     const ranges = splitDateRangeIntoChunks(from || today, to || today, 31);
