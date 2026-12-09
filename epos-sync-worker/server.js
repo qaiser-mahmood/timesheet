@@ -2080,15 +2080,8 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
   let pageNum = 0;
   const maxPages = 1000; // Abort before saving if this safety limit is reached.
 
-  while (pageNum < maxPages) {
-    pageNum++;
-
-    if (typeof page.waitForSelector === 'function') {
-      await page.waitForSelector('.MuiDataGrid-row, tr[data-id], [role="row"], table tbody tr', { timeout: 8000 }).catch(() => {});
-    }
-
     // Extract rows from current page DOM (including scrolling through virtualized scroller if present)
-    const pageRows = await page.evaluate(async ({ defaultYear, defaultDateIso, yesterdayIso } = {}) => {
+    const readRows = () => page.evaluate(async ({ defaultYear, defaultDateIso, yesterdayIso } = {}) => {
       function toIso(y, m, d) {
         return String(y) + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
       }
@@ -2294,6 +2287,23 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       return Array.from(rowsMap.values());
     }, { defaultYear, defaultDateIso, yesterdayIso });
 
+  const keyFor = r => r.eposId ? `epos_${r.eposId}` : `${r.date}_${r.time}_${r.amount.toFixed(2)}_${r.raw}`;
+  let nextRows;
+  while (pageNum < maxPages) {
+    pageNum++;
+
+    if (typeof page.waitForSelector === 'function') {
+      await page.waitForSelector('.MuiDataGrid-row, tr[data-id], [role="row"], table tbody tr', { timeout: 8000 }).catch(() => {});
+    }
+
+    const pageRows = nextRows || await readRows();
+    nextRows = null;
+    const dates = [...new Set(pageRows.map(r => r.date))].sort();
+    if (dates.length) console.log(`[EposScrape] Page ${pageNum} dates: ${dates[0]} to ${dates[dates.length - 1]}`);
+    if (pageNum === 1 && expectedFrom && expectedTo && dates.length && dates.every(d => d < expectedFrom || d > expectedTo)) {
+      throw new Error('Epos returned transactions outside the selected range. Sales were not saved.');
+    }
+
     if (pageRows.length === 0) {
       const reportUrl = new URL(page.url());
       const emptyReport = page.getByText(/^(no transaction found|no (?:rows|results|data|records|transactions)(?: (?:found|available|to (?:display|show)))?|0\s*[–-]\s*0 of 0)[.!]?$/i).first();
@@ -2306,7 +2316,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
 
     let addedThisPage = 0;
     for (const r of pageRows) {
-      const uniqueKey = r.eposId ? `epos_${r.eposId}` : `${r.date}_${r.time}_${r.amount.toFixed(2)}_${r.raw}`;
+      const uniqueKey = keyFor(r);
       if (!seenIds.has(uniqueKey)) {
         seenIds.add(uniqueKey);
         allTxList.push(r);
@@ -2320,11 +2330,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       throw new Error('Epos repeated a transaction page. Partial sales were not saved.');
     }
 
-    const snapshot = () => Array.from(document.querySelectorAll('.MuiDataGrid-row, tr[data-id], [role="row"], tbody tr'))
-      .filter(row => /\d/.test(row.innerText || '') && !row.querySelector?.('[role="columnheader"], th'))
-      .map(row => [row.getAttribute('data-id'), row.innerText].join('|')).join('\n');
-    const rowsBefore = await page.evaluate(snapshot);
-    const navigation = await page.evaluate(parsedRows => {
+    const navigation = await page.evaluate(({parsedRows, collected}) => {
       const visible = el => el.getClientRects().length > 0;
       const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(visible);
       const footer = Array.from(document.querySelectorAll('.MuiTablePagination-root, .MuiDataGrid-footerContainer')).find(visible);
@@ -2333,6 +2339,9 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       const rangeText = range ? range[0] : 'unknown range';
       if (range && parsedRows !== Number(range[2]) - Number(range[1]) + 1) {
         throw new Error(`Epos displayed ${rangeText}, but ${parsedRows} transactions were readable. Partial sales were not saved.`);
+      }
+      if (range && collected !== Number(range[2])) {
+        throw new Error(`Epos footer shows ${rangeText}, but only ${collected} distinct transactions have been collected. Partial sales were not saved.`);
       }
       if (range && Number(range[2]) >= Number(range[3])) return null;
       const names = el => [el.getAttribute('aria-label'), el.title, el.innerText].filter(Boolean);
@@ -2346,22 +2355,38 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         return null;
       }
       control.setAttribute('data-epos-sync-next', 'active');
-      return {rangeText};
-    }, pageRows.length);
+      return {rangeText, nextStart: range ? Number(range[2]) + 1 : null};
+    }, {parsedRows: pageRows.length, collected: seenIds.size});
     if (!navigation) break;
     const button = page.locator('[data-epos-sync-next="active"]').first();
     await button.click({timeout:10000});
     await page.evaluate(() => document.querySelector('[data-epos-sync-next="active"]')?.removeAttribute('data-epos-sync-next'));
-    let changed = false;
-    for (let w = 0; w < 80; w++) {
+    const deadline = Date.now() + 30000;
+    let footerAdvanced = false;
+    for (let attempt = 0; attempt < 85 && Date.now() < deadline; attempt++) {
       await page.waitForTimeout(350);
-      const rowsAfter = await page.evaluate(snapshot);
-      if (rowsAfter && rowsAfter !== rowsBefore) {
-        changed = true;
-        break;
+      let expectedCount = null;
+      if (navigation.nextStart) {
+        const range = await page.evaluate(() => {
+          const footer = Array.from(document.querySelectorAll('.MuiTablePagination-root, .MuiDataGrid-footerContainer')).find(el => el.getClientRects().length);
+          const text = footer?.innerText || document.querySelector('.MuiTablePagination-displayedRows')?.textContent || '';
+          const m = text.replace(/,/g, '').match(/(\d+)\s*[-–—]\s*(\d+)\s+(?:of|\/)\s*(\d+)/i);
+          return m ? {start:Number(m[1]), end:Number(m[2])} : null;
+        });
+        if (range?.start !== navigation.nextStart) continue;
+        footerAdvanced = true;
+        expectedCount = range.end - range.start + 1;
       }
+      const candidate = await readRows();
+      const fresh = candidate.filter(r => !seenIds.has(keyFor(r)));
+      if (!fresh.length || (expectedCount !== null && (candidate.length !== expectedCount || fresh.length !== expectedCount))) continue;
+      nextRows = candidate;
+      break;
     }
-    if (!changed) throw new Error(`Epos pagination did not advance from ${navigation.rangeText} after a Next click (${pageRows.length} readable rows). Partial sales were not saved.`);
+    if (!nextRows) {
+      const detail = footerAdvanced ? 'footer advanced but the new transaction rows were not readable' : 'pagination did not advance to readable new transactions';
+      throw new Error(`Epos ${detail} after ${navigation.rangeText}. Partial sales were not saved.`);
+    }
     if (pageNum === maxPages) throw new Error('Epos pagination limit reached. Partial sales were not saved.');
     await page.waitForTimeout(200);
   }

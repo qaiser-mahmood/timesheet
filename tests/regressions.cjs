@@ -73,7 +73,7 @@ test('Telegram registers the Render webhook and processes an authorized status u
  await handle(req,response());
  assert.equal(messages.length,1);
 });
-test('sync keeps the report page size and saves all fifteen transactions across two pages', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+test('sync keeps the report page size and waits for new rows on all five pages of a 42-entry report', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
  const browser=await chromium.launch();
  t.after(()=>browser.close());
@@ -82,17 +82,23 @@ test('sync keeps the report page size and saves all fifteen transactions across 
  await page.evaluate(()=>{
   function render(start,end){
    document.querySelector('tbody').innerHTML=Array.from({length:end-start+1},(_,i)=>
-    '<tr data-id="'+(start+i)+'"><td>2026-12-09 10:00 $2.00 Cash</td></tr>').join('');
-   document.querySelector('span').textContent=start+'–'+end+' of 15';
+    '<tr data-id="'+(start+i)+'"><th scope="row">Sale</th><td>2026-12-09 10:00 $2.00 Cash</td></tr>').join('');
+   document.querySelector('span').textContent=start+'–'+end+' of 42';
   }
   render(1,10);
-  document.querySelector('[aria-label="Next page"]').onclick=e=>{if(e.isTrusted) render(11,15);};
+  let last=10;
+  document.querySelector('[aria-label="Next page"]').onclick=e=>{
+   if(!e.isTrusted)return;
+   const start=last+1;last=Math.min(42,last+10);
+   document.querySelector('span').textContent=start+'–'+last+' of 42';
+   setTimeout(()=>render(start,last),650);
+  };
  });
  const w=worker();w.context.fetch=async()=>dbResponse();
  const result=await w.context.scrapeAndSaveCurrentPage(page,'test',false);
  assert.equal(await page.locator('select').inputValue(),'10');
- assert.equal(result.totalTx,15);
- assert.equal(result.daysBatch[0].totalSales,30);
+ assert.equal(result.totalTx,42);
+ assert.equal(result.daysBatch[0].totalSales,84);
 });
 test('bookmarklet tokens are upload-only and expire',async()=>{
  const w=worker(),r=w.route('/api/bookmarklet-sync');
@@ -620,7 +626,7 @@ test('Epos aborts without writing when pagination stalls',async()=>{
  const row={eposId:'one',date:'2026-10-25',time:'12:00',hour:'12:00',amount:10,isCash:false,raw:'row'};
  let evaluations=0;
  const page={locator:()=>emptyLocator,waitForTimeout:async()=>{},evaluate:async()=>{
-  evaluations++;if(evaluations===1)return [row];if(evaluations===3)return true;return 'one';
+  evaluations++;if(evaluations===2)return {rangeText:'unknown range'};return [row];
  }};
  await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false),/pagination did not advance/);
  assert.equal(writes,0);
@@ -763,10 +769,8 @@ test('Epos multi-page pagination advances and collects all transactions across p
   evaluate:async()=>{
    evaluations++;
    if(evaluations===1)return [row1]; // Page 1 rows
-   if(evaluations===2)return 'initial';
-   if(evaluations===3)return true;   // Next clicked
-   if(evaluations===5)return 'tx2';  // Next page row loaded (advancement confirmed)
-   if(evaluations===6)return [row2]; // Page 2 rows
+   if(evaluations===2)return {rangeText:'unknown range'};
+   if(evaluations===4)return [row2];
    return false;                     // Next button disabled (final page)
   }
  };
@@ -791,14 +795,12 @@ test('Epos rejects repeated transaction pages without saving partial sales',asyn
   evaluate:async()=>{
    evaluations++;
    if(evaluations===1)return [row1]; // Page 1 rows
-   if(evaluations===2)return 'initial';
-   if(evaluations===3)return true;   // Next clicked
-   if(evaluations===5)return 'tx1-repeat'; // DOM changed
-   if(evaluations===6)return [row1]; // Page 2 returns same row1 (0 new rows added)
+   if(evaluations===2)return {rangeText:'unknown range'};
+   if(evaluations>=4)return [row1];
    return false;
   }
  };
- await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false),/repeated/);
+ await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'test',false),/readable new transactions/);
  assert.equal(writes,0);
 });
 
