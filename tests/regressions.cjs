@@ -295,7 +295,7 @@ test('a failed challenge cools down credential submission without counting skipp
   w.advance(1800001);
   await w.context.runSync();
   assert.equal(alerts,1);
-  await assert.rejects(w.context.ensureLoggedIn(), /session is offline/);
+  await assert.rejects(w.context.ensureLoggedIn(), /requires sign-in/);
 });
 
 test('credential-entry failures expose only a safe message to status, logs and Telegram', async () => {
@@ -798,4 +798,27 @@ test('pagination ignores unrelated arrows and detects appended transaction rows'
  assert.equal(result.totalTx,2);
  assert.equal(result.daysBatch[0].totalSales,25);
  assert.equal(await page.evaluate(()=>Boolean(window.wrong)),false);
+});
+
+test('website sync rechecks an offline session and recovers a closed browser without requesting login', async () => {
+ const w=worker();
+ vm.runInContext('appState.offlineNotified=true',w.context);
+ let attempts=0;
+ w.context.ensureLoggedIn=async(force,manual)=>{
+  assert.equal(force,false);assert.equal(manual,false);
+  if (++attempts===1) throw Error('page.title: Target page, context or browser has been closed');
+  return {};
+ };
+ w.context.scrapeAndSaveCurrentPage=async()=>({daysBatch:[],totalTx:0,pagesLoaded:1});
+ assert.equal((await w.context.runSync(true)).txCount,0);
+ assert.equal(attempts,2);
+});
+test('a report timeout does not send an offline alert or block the next scheduled run', async () => {
+ const w=worker();let probes=0;
+ w.context.getActivePage=async()=>({});
+ w.context.openReport=async()=>{probes++;throw Error('Report navigation timed out');};
+ w.context.sendTelegramMessage=()=>assert.fail();
+ for(let i=0;i<2;i++) await assert.rejects(w.context.runSync(),/navigation timed out/);
+ assert.equal(probes,2);
+ assert.ok(!vm.runInContext('appState.offlineNotified',w.context));
 });
