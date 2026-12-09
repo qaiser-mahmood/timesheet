@@ -50,6 +50,29 @@ test('dangerous runtime evaluators are absent and operational routes require man
   assert.equal(res.statusCode,401,p);assert.equal(next,false);
  }
 });
+test('Telegram registers the Render webhook and processes an authorized status update once', async () => {
+ const w = worker({env:{TELEGRAM_BOT_TOKEN:'test-token',TELEGRAM_CHAT_ID:'42',RENDER_EXTERNAL_URL:'https://fixture.onrender.com'}});
+ let registration;
+ w.context.fetch = async (_, options) => { registration = JSON.parse(options.body); return dbResponse({ok:true}); };
+ await w.context.startTelegram();
+ assert.equal(registration.url,'https://fixture.onrender.com/telegram/webhook');
+ const messages=[];
+ w.context.sendTelegramMessage = async text => messages.push(text);
+ const handle=w.route('/telegram/webhook').handlers[0];
+ const req={headers:{},body:{update_id:1,message:{from:{id:42},chat:{id:42},text:'/status'}}};
+ const denied=response();
+ await handle(req,denied);
+ assert.equal(denied.statusCode,403);
+ req.headers['x-telegram-bot-api-secret-token']=registration.secret_token;
+ await handle(req,response());
+ await handle(req,response());
+ assert.equal(messages.length,1);
+ assert.match(messages[0],/Worker Status/);
+ req.body.update_id=2;
+ req.body.message.chat.id=-42;
+ await handle(req,response());
+ assert.equal(messages.length,1);
+});
 test('bookmarklet tokens are upload-only and expire',async()=>{
  const w=worker(),r=w.route('/api/bookmarklet-sync');
  let res=response(),next=false;
