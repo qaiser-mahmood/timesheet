@@ -2597,6 +2597,12 @@ async function runSync(isManual = false, notifyTelegram = false, from = null, to
     return;
   }
 
+  // Once the session is known to be offline, only an explicit login can resume it.
+  if (appState.offlineNotified) {
+    if (isManual) throw new Error('Epos session is offline. Send /login to reconnect.');
+    return;
+  }
+
   if (appState.isSyncing || filteringReport || resettingBrowser) {
     if (isManual) throw new Error('Another browser operation is in progress.');
     console.log('Browser is busy. Skipping scheduled sync.');
