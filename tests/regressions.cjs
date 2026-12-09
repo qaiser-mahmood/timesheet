@@ -597,6 +597,28 @@ test('Epos client includes the selected dates and shows failure when worker reje
  assert.ok(requested.includes('from=2026-09-01'));assert.ok(requested.includes('to=2026-09-30'));
  assert.ok(element.innerText.includes('Sync not completed'));
 });
+test('Epos CSV reads real record separators and quoted fields and verifies split payments before saving', async () => {
+ const calls = [];
+ const context = vm.createContext({document:{getElementById:()=>null}, prompt:()=> '3.25',
+  callSheetApi:async args=>calls.push(args), hourlySalesStore:[], cleanDateStr:s=>s, selectDayInline(){}});
+ vm.runInContext(sourceBetween(html,'        function readEposCsvRecords(', '        let currentAnalyticsTab'),context);
+ for (const newline of ['\r\n','\n','\r']) {
+  const csv = ['\uFEFFtransactionId,date,customer,paymentMethod,amount',
+   '1,2026-11-15T10:10:47,"A ""name""'+newline+'here",Cash,7.50',
+   '2,2026-11-15T11:05:00,,"Card, Cash",16',
+   '3,2026-11-16T12:15:00,,Card,-1.50',''].join(newline);
+  calls.length=0;
+  await context.parseEposCsvAndSave(csv);
+  assert.equal(calls.length,2);
+  const day=calls.find(d=>d.date==='2026-11-15');
+  assert.deepEqual([day.totalSales,day.cashSales,day.cardSales,day.hourly['11:00']],[23.5,10.75,12.75,16]);
+  assert.equal(calls.find(d=>d.date==='2026-11-16').cardSales,-1.5);
+  calls.length=0;context.prompt=()=>null;
+  await assert.rejects(context.parseEposCsvAndSave(csv),/cancelled/);
+  assert.equal(calls.length,0);
+  context.prompt=()=> '3.25';
+ }
+});
 test('generated bookmarklet includes only the scoped upload token and parses as JavaScript',async()=>{
  const c={auth:{currentUser:{email:'manager',getIdToken:async()=> 'manager-secret'}},isAuthorizedEmail:()=>true,EPOS_WORKER_URL:'https://example.invalid',fetch:async()=>({ok:true,json:async()=>({token:'upload-token'})})};
  vm.createContext(c);vm.runInContext(sourceBetween(html,'        async function getBookmarkletCodeString(', '        async function openEposModal('),c);
