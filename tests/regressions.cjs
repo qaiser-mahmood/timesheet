@@ -602,7 +602,29 @@ test('generated bookmarklet includes only the scoped upload token and parses as 
  vm.createContext(c);vm.runInContext(sourceBetween(html,'        async function getBookmarkletCodeString(', '        async function openEposModal('),c);
  const code=await c.getBookmarkletCodeString();
  assert.ok(code.includes('upload-token'));assert.ok(!code.includes('manager-secret'));assert.ok(code.includes('Authorization'));
- new vm.Script(code.slice('javascript:'.length));
+ new vm.Script(decodeURIComponent(code.slice('javascript:'.length)));
+});
+test('bookmarklet uploads 42 historical sales across five delayed pages, grouped by report date', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const c={auth:{currentUser:{email:'manager',getIdToken:async()=>'manager-token'}},isAuthorizedEmail:()=>true,EPOS_WORKER_URL:'https://upload.invalid',fetch:async()=>({ok:true,json:async()=>({token:'upload-token'})})};
+ vm.createContext(c);vm.runInContext(sourceBetween(html,'        async function getBookmarkletCodeString(', '        async function openEposModal('),c);
+ const code=await c.getBookmarkletCodeString();
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const browser=await chromium.launch();t.after(()=>browser.close());
+ const page=await browser.newPage();
+ await page.route('https://reporting.eposnowhq.com/transactions',route=>route.fulfill({contentType:'text/html',body:'<table><tbody></tbody></table><div class="MuiTablePagination-root"><span></span><button aria-label="Next page">Next</button></div>'}));
+ await page.goto('https://reporting.eposnowhq.com/transactions');
+ await page.evaluate(()=>{
+   let start=1;
+   const label=()=>document.querySelector('span').textContent=start+'–'+Math.min(start+9,42)+' of 42';
+   const rows=()=>document.querySelector('tbody').innerHTML=Array.from({length:Math.min(10,43-start)},(_,i)=>'<tr data-id="tx'+(start+i)+'"><td>'+(start+i<=20?'08 Dec 2025':'09 Dec 2025')+' 18:30 $2.00 Cash</td></tr>').join('');
+   label();rows();
+   document.querySelector('button').onclick=()=>{start+=10;label();setTimeout(rows,100);};
+   window.fetch=async(url,opts)=>{window.upload=JSON.parse(opts.body);return {ok:true,json:async()=>({})};};
+ });
+ await page.evaluate(decodeURIComponent(code.slice('javascript:'.length)));
+ const upload=await page.evaluate(()=>window.upload);
+ assert.equal(upload.transactions.length,42);
+ assert.deepEqual(upload.days.map(d=>[d.date,d.count,d.totalSales]),[['2025-12-09',22,44],['2025-12-08',20,40]]);
 });
 test('BAS worksheet excludes cash, includes delivery sales and uses actual payroll',()=>{
  const fields={basActualW1:{value:''},basActualW2:{value:''},basBoxG1:{},basBox1A:{},basBoxW1:{},basBoxW2:{},basTotalPayable:{}};
