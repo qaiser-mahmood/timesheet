@@ -73,6 +73,27 @@ test('Telegram registers the Render webhook and processes an authorized status u
  await handle(req,response());
  assert.equal(messages.length,1);
 });
+test('sync keeps the report page size and saves all fifteen transactions across two pages', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const browser=await chromium.launch();
+ t.after(()=>browser.close());
+ const page=await browser.newPage();
+ await page.setContent('<table><tbody></tbody></table><div class="MuiTablePagination-root"><select aria-label="rows per page"><option>10</option><option>100</option></select><span class="MuiTablePagination-displayedRows"></span><button aria-label="Next page">Next</button></div>');
+ await page.evaluate(()=>{
+  function render(start,end){
+   document.querySelector('tbody').innerHTML=Array.from({length:end-start+1},(_,i)=>
+    '<tr data-id="'+(start+i)+'"><td>2026-12-09 10:00 $2.00 Cash</td></tr>').join('');
+   document.querySelector('span').textContent=start+'–'+end+' of 15';
+  }
+  render(1,10);
+  document.querySelector('button').onclick=()=>render(11,15);
+ });
+ const w=worker();w.context.fetch=async()=>dbResponse();
+ const result=await w.context.scrapeAndSaveCurrentPage(page,'test',false);
+ assert.equal(await page.locator('select').inputValue(),'10');
+ assert.equal(result.totalTx,15);
+ assert.equal(result.daysBatch[0].totalSales,30);
+});
 test('bookmarklet tokens are upload-only and expire',async()=>{
  const w=worker(),r=w.route('/api/bookmarklet-sync');
  let res=response(),next=false;

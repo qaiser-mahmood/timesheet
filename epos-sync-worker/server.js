@@ -2063,7 +2063,7 @@ async function applyEposDateFilter(page, fromIso, toIso, notifyTelegram = true) 
   }
 }
 
-// Scrapes currently displayed transactions from table (switching to 100/page and paginating completely)
+// Read the current report one page at a time.
 async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = true, expectedFrom = null, expectedTo = null) {
   console.log(`[EposScrape] Scraping transactions view (${chunkLabel})...`);
 
@@ -2074,49 +2074,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
   const yesterdayIso = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE }).format(yDate);
   const defaultYear = parseInt(defaultDateIso.slice(0, 4), 10);
 
-  // Step 1: Switch Rows per page to 100 for fast, full extraction
-  try {
-    if (typeof page.waitForSelector === 'function') {
-      await page.waitForSelector('.MuiTablePagination-root, .MuiDataGrid-row, tr[data-id], table tbody tr', { timeout: 12000 }).catch(() => {});
-    }
-
-    // Prioritize MUI combobox / select button
-    const combobox = page.locator('.MuiTablePagination-root div[role="combobox"], .MuiTablePagination-root div[role="button"], .MuiTablePagination-select, [aria-labelledby*="pagination"] [role="combobox"]').first();
-    let set100 = false;
-    if (await combobox.count() > 0) {
-      const curVal = (await combobox.innerText().catch(() => '')).trim();
-      if (curVal === '100') {
-        set100 = true;
-      } else {
-        await combobox.scrollIntoViewIfNeeded().catch(() => {});
-        await combobox.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(600);
-        const opt100 = page.locator('li[data-value="100"], [role="option"][data-value="100"], .MuiMenuItem-root[data-value="100"], li:has-text("100"), [role="option"]:has-text("100")').first();
-        if (await opt100.count() > 0) {
-          await opt100.click({ force: true }).catch(() => {});
-          await page.waitForTimeout(2500);
-          console.log('[EposScrape] Set rows per page to 100 via combobox.');
-          set100 = true;
-        } else {
-          await page.keyboard.press('Escape').catch(() => {});
-        }
-      }
-    }
-
-    // Fallback: If combobox not found or didn't set, try visible native select (excluding hidden MUI internal input)
-    if (!set100) {
-      const nativeSelect = page.locator('.MuiTablePagination-root select:not([aria-hidden="true"]):not(.MuiSelect-nativeInput), select[aria-label*="rows" i]:not([aria-hidden="true"])').first();
-      if (await nativeSelect.count() > 0) {
-        await nativeSelect.selectOption('100').catch(() => {});
-        await page.waitForTimeout(1500);
-        console.log('[EposScrape] Selected 100 rows per page via native select.');
-      }
-    }
-  } catch (e) {
-    console.warn('[EposScrape] Notice setting 100 rows/page:', e.message);
-  }
-
-  // Step 2: Page traversal loop
+  // Keep the report's selected page size so its footer and rows describe the same page.
   let allTxList = [];
   const seenIds = new Set();
   let pageNum = 0;
@@ -2287,9 +2245,15 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       ingest(extractMountedRows());
 
       // If virtual scroller exists (MUI DataGrid), scroll down incrementally to mount all virtualized rows
-      const scroller = document.querySelector('.MuiDataGrid-virtualScroller, .MuiDataGrid-windowContainer, .MuiDataGrid-window, [role="grid"]');
-      if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
-        const step = Math.max(200, Math.floor(scroller.clientHeight * 0.7));
+      const mountedRow = document.querySelector('.MuiDataGrid-row, tr[data-id], tbody tr, [role="rowgroup"] [role="row"]');
+      let scroller = mountedRow?.parentElement;
+      while (scroller && scroller !== document.documentElement) {
+        if (scroller.clientHeight && scroller.scrollHeight > scroller.clientHeight + 1 &&
+            /^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY)) break;
+        scroller = scroller.parentElement;
+      }
+      if (scroller && scroller !== document.documentElement) {
+        const step = Math.max(1, Math.floor(scroller.clientHeight * 0.7));
         const maxScroll = scroller.scrollHeight;
         for (let top = step; top <= maxScroll + step; top += step) {
           scroller.scrollTop = Math.min(top, maxScroll);
@@ -2371,7 +2335,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       const label = document.querySelector('.MuiTablePagination-displayedRows')?.textContent || '';
       const range = label.replace(/,/g, '').match(/(\d+)\s*[-–]\s*(\d+)\s+of\s+(\d+)/i);
       if (range && parsedRows < Number(range[2]) - Number(range[1]) + 1) {
-        throw new Error('Epos displayed more transactions than could be read. Partial sales were not saved.');
+        throw new Error(`Epos displayed rows ${range[1]}–${range[2]} of ${range[3]}, but only ${parsedRows} transactions were readable. Partial sales were not saved.`);
       }
       if (range && Number(range[2]) >= Number(range[3])) return false;
 
