@@ -22,6 +22,7 @@ function worker({ env = {}, chromium = {}, sessionStore = { load: async () => un
   require: name => name === 'express' ? express : name === 'dotenv' ? {config(){}} :
    name === 'node-cron' ? {schedule(){}} : name === 'playwright' ? {chromium} :
    name === './session-store' ? {createSessionStore:()=>sessionStore} :
+   name === './report-export' ? require('../epos-sync-worker/report-export') :
    name === 'fs' ? {existsSync:()=>false,writeFileSync(){}} : require(name),
   process:{env:{LOYVERSE_TOKEN:'test',SUPABASE_SERVICE_ROLE_KEY:'test',...env},uptime:()=>0},
   __dirname:path.join(root,'epos-sync-worker'), Buffer,URL,Intl,AbortSignal,
@@ -419,6 +420,22 @@ test('concurrent login callers share one verification challenge, including an im
   assert.equal(vm.runInContext('appState.pending2FACode', w.context), null);
 });
 
+test('a report redirect to the Epos sign-in error page sends one offline alert and waits for manual login', async () => {
+  const w = worker();
+  let reportChecks = 0;
+  const messages = [];
+  w.context.getActivePage = async () => ({ goto: () => assert.fail('a sync must never start login') });
+  w.context.openReport = async () => { reportChecks++; return 'sso-error'; };
+  w.context.supabaseServerFetch = async () => [{ id: 1 }];
+  w.context.sendTelegramMessage = async msg => messages.push(msg);
+  await w.context.runSync();
+  await w.context.runSync();
+  await assert.rejects(w.context.runSync(true, false), { code: 'EPOS_OFFLINE' });
+  assert.equal(reportChecks, 2);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /offline.*\/login/i);
+});
+
 test('an SSO error uses the sign-in portal once and an unverified dashboard never saves a session', async () => {
   let saves = 0;
   const w = worker({ sessionStore: { save: async () => { saves++; } } });
@@ -619,6 +636,50 @@ test('Epos CSV reads real record separators and quoted fields and verifies split
   context.prompt=()=> '3.25';
  }
 });
+test('Epos export requires the full footer count, actual IDs, matching first page, shop, date and payment amounts', () => {
+ const {parseTransactionExport} = require('../epos-sync-worker/report-export');
+ const h='transactionId,date,staff,location,customer,paymentMethod,amount,currency';
+ const a='90071992547409931,2026-12-10T09:14:59,,"Anatolya Kebabs","example, ""one""",Card,12,AUD';
+ const b='90071992547409932,2026-12-10T10:15:00,,Anatolya Kebabs,"two\r\nlines",Cash,-2.25,AUD';
+ const opts={count:2,from:'2026-12-10',to:'2026-12-10',anchors:[{eposId:'90071992547409931',date:'2026-12-10',amount:12}]};
+ const csv='\uFEFF'+[h,a,b].join('\r\n');
+ const rows=parseTransactionExport(csv,opts);
+ assert.equal(rows.length,2);assert.deepEqual([rows[1].amount,rows[1].isCash,rows[1].hour],[-2.25,true,'10:00']);
+ assert.ok(rows.every(r=>!r.raw.includes('example')));
+ for(const invalid of [csv.replace('90071992547409932','90071992547409931'),csv.replace('09:14','25:14'),
+   csv.replace('12-10','12-09'),csv.replace('Anatolya Kebabs','Other shop'),csv.replace('Card,12','Card,13'),
+   csv.replace('Cash,-2.25','"Cash, Card",-2.25'),[h,a].join('\n')]) assert.throws(()=>parseTransactionExport(invalid,opts));
+});
+
+test('worker saves a complete native export when Epos Next only changes the footer', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const browser=await chromium.launch();t.after(()=>browser.close());
+ const page=await browser.newPage();
+ const dt='2026-12-10', count=13;
+ const csv='transactionId,date,location,paymentMethod,amount,currency\r\n'+Array.from({length:count},(_,i)=>
+   [9000+i,dt+'T16:30:00','Anatolya Kebabs',i%2?'Card':'Cash',i+1,'AUD'].join(',')).join('\r\n');
+ const table=Array.from({length:10},(_,i)=>'<tr data-id="'+(9000+i)+'"><td data-field="date">'+dt+' 16:30</td><td data-field="amount">$'+(i+1)+'</td></tr>').join('');
+ await page.setContent('<table><tbody>'+table+'</tbody></table><div class="MuiTablePagination-root"><span>1–10 of 13</span><button aria-label="Next page" onclick="document.querySelector(\'span\').textContent=\'11–13 of 13\'">Next</button></div><button id="export">Export</button>');
+ await page.evaluate(csv=>{document.querySelector('#export').onclick=()=>{
+   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='Transaction_Report.csv';a.click();
+ };},csv);
+ const w=worker(), writes=[];w.context.fetch=async(url,opts)=>{writes.push(JSON.parse(opts.body));return dbResponse()};
+ const r=await w.context.scrapeAndSaveCurrentPage(page,'export',false,dt,dt);
+ assert.equal(r.totalTx,count);assert.equal(r.daysBatch[0].totalSales,91);assert.equal(r.daysBatch[0].cashSales,49);
+ assert.equal(writes[1].length,13);assert.equal(writes[1][12].id,'epos_9012');
+ assert.equal(await page.locator('.MuiTablePagination-root span').innerText(),'1–10 of 13');
+});
+
+test('worker can verify one complete page when export is unavailable', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();
+ const {readAsOnePage}=require('../epos-sync-worker/report-export');
+ await page.setContent('<div class="MuiTablePagination-root"><span>1–10 of 13</span><select><option>10</option><option>25</option></select></div>');
+ await page.locator('select').evaluate(el=>el.onchange=()=>{document.querySelector('span').textContent='1–13 of 13';});
+ const rows=Array.from({length:13},(_,i)=>({eposId:String(100+i),amount:i,date:'2026-12-10'}));
+ assert.deepEqual(await readAsOnePage(page,13,rows.slice(0,10),async()=>rows),rows);
+});
+
 test('generated bookmarklet includes only the scoped upload token and parses as JavaScript',async()=>{
  const c={auth:{currentUser:{email:'manager',getIdToken:async()=> 'manager-secret'}},isAuthorizedEmail:()=>true,EPOS_WORKER_URL:'https://example.invalid',fetch:async()=>({ok:true,json:async()=>({token:'upload-token'})})};
  vm.createContext(c);vm.runInContext(sourceBetween(html,'        async function getBookmarkletCodeString(', '        async function openEposModal('),c);
