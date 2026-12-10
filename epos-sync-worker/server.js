@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { createSessionStore } = require('./session-store');
-const { parseTransactionExport, downloadTransactionExport, readAsOnePage, observeReportCounts, observedCount, reportNavigation } = require('./report-export');
+const { parseTransactionExport, downloadTransactionExport, readAsOnePage, observeReportCounts, observedCount, reportNavigation, fullReportRows } = require('./report-export');
 
 function numberOrDefault(value, fallback = 0) {
   if (value === null || value === undefined || value === '') return fallback;
@@ -2400,13 +2400,21 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     if (!navigation) break;
     if (navigation.total != null) reportTotal = navigation.total;
     if (pageNum === 1 && navigation.total && expectedFrom && expectedTo && pageRows.every(r => r.eposId)) {
-      const csv = await downloadTransactionExport(page);
+      const options = {from:expectedFrom,to:expectedTo,count:navigation.total,anchors:pageRows};
+      let sourceRows = fullReportRows(page, options);
+      const sourceReady = () => Boolean(sourceRows || (sourceRows = fullReportRows(page, options)));
+      const csv = sourceRows ? null : await downloadTransactionExport(page, sourceReady);
+      if (sourceReady()) {
+        allTxList = sourceRows;
+        console.log('[EposScrape] Verified complete report response:', allTxList.length, 'distinct transactions.');
+        break;
+      }
       if (csv !== null) {
         allTxList = parseTransactionExport(csv, {from: expectedFrom, to: expectedTo, count: navigation.total, anchors: pageRows});
         console.log('[EposScrape] Verified report export against the footer and first page:', allTxList.length, 'transactions.');
         break;
       }
-      const singlePage = await readAsOnePage(page, navigation.total, pageRows, readRows);
+      const singlePage = await readAsOnePage(page, navigation.total, pageRows, () => fullReportRows(page, options) || readRows());
       if (singlePage) {
         if (singlePage.some(r => r.date < expectedFrom || r.date > expectedTo))
           throw Error('Epos returned transactions outside the selected range. Sales were not saved.');

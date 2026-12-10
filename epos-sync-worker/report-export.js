@@ -3,10 +3,10 @@
 const observedReports = new WeakMap();
 function observeReportCounts(page) {
   if (observedReports.has(page)) return;
-  const state = { generation: 0, counts: [] };
+  const state = { generation: 0, counts: [], batches: [] };
   observedReports.set(page, state);
   page.on('framenavigated', frame => {
-    if (frame === page.mainFrame()) { state.generation++; state.counts = []; }
+    if (frame === page.mainFrame()) { state.generation++; state.counts = []; state.batches = []; }
   });
   page.on('response', async res => {
     const generation = state.generation;
@@ -24,6 +24,19 @@ function observeReportCounts(page) {
       const bytes = await res.body();
       if (bytes.length > 4000000 || generation !== state.generation) return;
       const payload = JSON.parse(bytes.toString('utf8'));
+      if (Array.isArray(payload?.transaction) && payload.transaction.length && payload.transaction.length <= 30000) {
+        // Keep only the six fields needed for sales. Staff, customer and receipt details stay out of the cache.
+        const project = (v, keys) => {
+          if (Array.isArray(v)) return v.map(e => typeof e === 'object' && e ? keys.map(k=>e[k]).find(s=>typeof s==='string') : e).join(', ');
+          if (v && typeof v==='object') return keys.map(k=>v[k]).find(s=>typeof s==='string' || typeof s==='number');
+          return v;
+        };
+        const batch = payload.transaction.map(r => [
+          typeof r?.transactionId === 'number' && !Number.isSafeInteger(r.transactionId) ? '' : r?.transactionId,
+          r?.date, project(r?.location,['name','locationName']), project(r?.paymentMethod,['name','paymentMethod','type']),
+          project(r?.amount,['amount','value']), project(r?.currency,['code','currencyCode'])].map(v=>String(v ?? '').trim()));
+        state.batches = [batch,...state.batches].slice(0,3);
+      }
       const fields = obj => Object.keys(obj && typeof obj === 'object' ? obj : {}).filter(k =>
         /^(?:transaction|id|date|time|amount|value|tax|tender|payment|page|limit|offset|size|total|count|record|data|result|list|item|sale|gross|net|currency|location|device|name|type|method|details|status|meta|has|more|next|created|at|summary|response|number|entries|s|_)+$/i.test(k)).slice(0,30);
       const groups = [payload, payload?.data, payload?.result].filter(Boolean).flatMap(obj =>
@@ -110,8 +123,11 @@ function csvRecords(text) {
   return records;
 }
 
-function parseTransactionExport(text, { from, to, count, anchors = [] }) {
-  const [header = [], ...rows] = csvRecords(text);
+function parseTransactionExport(text, options) {
+  return parseReportRecords(csvRecords(text), options);
+}
+function parseReportRecords(records, { from, to, count, anchors = [] }) {
+  const [header = [], ...rows] = records;
   const fields = header.map(x => x.toLowerCase());
   for (const f of ['transactionid','date','amount','paymentmethod','currency','location']) {
     if (fields.filter(h => h === f).length !== 1) throw Error('Epos export is missing an unambiguous ' + f + ' column.');
@@ -144,7 +160,44 @@ function parseTransactionExport(text, { from, to, count, anchors = [] }) {
   return Array.from(byId.values());
 }
 
-async function downloadTransactionExport(page) {
+function fullReportRows(page, options) {
+  const {count, anchors} = options;
+  if (!anchors?.length || !anchors.every(r => r.eposId && r.time)) return null;
+  const header=['transactionId','date','location','paymentMethod','amount','currency'];
+  const targetTime = str => {
+    const m = String(str).trim().match(/^(\d{1,2}):(\d\d)(?::\d\d)?\s*([ap]m)?$/i);
+    if (!m) return null;
+    const h = m[3] ? (Number(m[1])%12 + (/^p/i.test(m[3]) ? 12 : 0)) : Number(m[1]);
+    return String(h).padStart(2,'0') + ':' + m[2];
+  };
+  const perth = new Intl.DateTimeFormat('sv-SE',{timeZone:'Australia/Perth',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  for (const batch of observedReports.get(page)?.batches || []) {
+    if (batch.length !== count) continue;
+    const ids = new Set(batch.map(r=>r[0]));
+    if (!anchors.every(r=>ids.has(r.eposId))) continue;
+    let lastError = 'timestamps do not match the displayed report';
+    for (const naiveUtc of [false,true]) {
+      try {
+        const converted=batch.map(([id,date,shop,pay,amount,currency])=>{
+          const zoned=/(?:Z|[+-]\d\d:\d\d)$/i.test(date);
+          const stamp = zoned || naiveUtc ? perth.format(new Date(zoned ? date : date+'Z')) : date;
+          return [id,stamp,shop,pay,amount,currency];
+        });
+        const rows=parseReportRecords([header,...converted],options), byId=new Map(rows.map(r=>[r.eposId,r]));
+        if (anchors.every(a=>targetTime(a.time)===targetTime(byId.get(a.eposId)?.time))) return rows;
+      } catch (e) {lastError=e.message;}
+    }
+    console.warn('[EposSource] Response validation counts:', JSON.stringify({rows:batch.length,
+      ids:ids.size, shopMatches:batch.filter(r=>r[2].toLowerCase()==='anatolya kebabs').length,
+      aud:batch.filter(r=>r[5]==='AUD').length, money:batch.filter(r=>/^-?\d+(?:\.\d{1,2})?$/.test(r[4])).length,
+      tender:batch.filter(r=>/^(cash|card|eftpos|visa|mastercard)$/i.test(r[3])).length,
+      isoDates:batch.filter(r=>/^\d{4}-\d\d-\d\d[T ]/.test(r[1])).length}));
+    throw Error('Epos returned a complete report response, but verification failed: ' + lastError);
+  }
+  return null;
+}
+
+async function downloadTransactionExport(page, sourceReady = () => false) {
   const label = /^(?:export|download)(?:\s+(?:(?:the|as|to|all)\s+)*(?:transactions?|report|data|csv|file)(?:\s*\(csv\))?)*$/i;
   const control = page.getByRole('button', {name: label})
     .or(page.locator('button:has(svg[data-testid*="FileDownload"]), button:has(svg[data-testid="DownloadIcon"]), button[title*="export" i], button[aria-label*="export" i]'))
@@ -159,7 +212,7 @@ async function downloadTransactionExport(page) {
   try {
     await control.click({timeout:5000});
     const started = Date.now();
-    for (let poll = 0; poll < 180 && !file && Date.now() - started < (confirmed ? 45000 : 9000); poll++) {
+    for (let poll = 0; poll < 180 && !file && !sourceReady() && Date.now() - started < (confirmed ? 45000 : 9000); poll++) {
       if (!confirmed && await dialog.count()) {
         const body = await dialog.innerText();
         if (!described) {
@@ -184,6 +237,7 @@ async function downloadTransactionExport(page) {
       if (!file) await page.waitForTimeout(250);
     }
     if (!file) {
+      if (sourceReady()) return null;
       if (await dialog.count()) {
         const close = dialog.getByRole('button', {name:/^(cancel|close|done|ok)$/i}).and(page.locator(':visible')).first();
         if (await close.count()) await close.click({timeout:3500});
@@ -247,4 +301,4 @@ async function readAsOnePage(page, count, anchors, readRows) {
   console.warn('[EposSource] Expanded page:', JSON.stringify({requested:size,expected:count,range:lastRange,readable:lastCount}));
   throw Error('Epos did not display the complete report at the selected page size. Partial sales were not saved.');
 }
-module.exports = {parseTransactionExport, downloadTransactionExport, readAsOnePage, observeReportCounts, observedCount, transactionPageCount, reportNavigation};
+module.exports = {parseTransactionExport, downloadTransactionExport, readAsOnePage, observeReportCounts, observedCount, transactionPageCount, reportNavigation, fullReportRows};

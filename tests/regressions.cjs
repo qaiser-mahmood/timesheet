@@ -745,6 +745,24 @@ test('startup can resume a saved report during trading hours without starting lo
  offline=[];hour=21;await w.context.resumeSavedReport();assert.deepEqual(calls,[[false,false]]);
 });
 
+test('69 native transactions reconcile to the footer and the ten visible IDs, amounts, dates and Perth minutes', async () => {
+ const {EventEmitter}=require('node:events');
+ const {observeReportCounts,fullReportRows}=require('../epos-sync-worker/report-export');
+ const page=new EventEmitter();page.mainFrame=()=>page;observeReportCounts(page);
+ const rows=Array.from({length:69},(_,i)=>({transactionId:12000+i,date:'2026-12-10T01:31:05Z',
+   location:'Anatolya Kebabs',paymentMethod:i%2?'Cash':'Card',amount:i+1,currency:'AUD',customer:'Private fixture'}));
+ const receive=async list=>{page.emit('response',{url:()=>'https://reporting.eposnowhq.com/transactions',status:()=>200,
+  headers:()=>({'content-type':'application/json'}),body:async()=>Buffer.from(JSON.stringify({transaction:list}))});await new Promise(setImmediate);};
+ const opt={count:69,from:'2026-12-10',to:'2026-12-10',
+   anchors:rows.slice(0,10).map(r=>({eposId:String(r.transactionId),time:'9:31 AM',amount:r.amount,date:'2026-12-10'}))};
+ await receive(rows.slice(0,50));assert.equal(fullReportRows(page,opt),null);
+ await receive(rows);const verified=fullReportRows(page,opt);
+ assert.equal(verified.length,69);assert.equal(verified[20].hour,'09:00');
+ assert.equal(verified.reduce((n,r)=>n+r.amount,0),2415);assert.ok(!JSON.stringify(verified).includes('Private fixture'));
+ assert.throws(()=>fullReportRows(page,{...opt,anchors:[{...opt.anchors[0],time:'10:31 AM'}]}), /verification failed/);
+ page.emit('framenavigated',page);assert.equal(fullReportRows(page,opt),null);
+});
+
 test('a loading report header is not treated as an empty or failed day', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
  const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();
