@@ -98,6 +98,15 @@ test('webhook login accepts the SMS code and confirms a verified report with out
  assert.equal(entered,'123456');assert.equal(vm.runInContext('appState.isAuthenticated',w.context),true);
  assert.equal(await command(3,'123456'),'OK');
 });
+test('failed screenshot delivery returns dialog labels instead of a permanent capturing message',async()=>{
+ const w=worker({env:{TELEGRAM_CHAT_ID:'42',TELEGRAM_BOT_TOKEN:'test-token'}});
+ w.context.getActivePage=async()=>({screenshot:async()=>Buffer.from('fixture'),title:async()=>'Reporting',url:()=>'https://example.invalid/report'});
+ w.context.sendTelegramPhoto=async()=>undefined;
+ w.context.getDialogLabels=async()=>'Open dialog: Export report. Buttons: Cancel, Download';
+ const res=response();await w.route('/telegram/webhook').handlers[0]({headers:{'x-telegram-bot-api-secret-token':vm.runInContext('webhookSecret',w.context)},
+   body:{update_id:7,message:{from:{id:42},chat:{id:42},text:'/screenshot'}}},res);
+ assert.match(res.body.text,/could not deliver.*Cancel, Download/);assert.doesNotMatch(res.body.text,/Capturing/);
+});
 test('sync keeps the report page size and waits for new rows on all five pages with earlier rows retained and whole-dollar amounts', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
  const browser=await chromium.launch();
@@ -745,6 +754,23 @@ test('worker can verify one complete page when export is unavailable', {skip:pro
  await page.locator('select').evaluate(el=>el.onchange=()=>{document.querySelector('span').textContent='1–13 of 13';});
  const rows=Array.from({length:13},(_,i)=>({eposId:String(100+i),amount:i,date:'2026-12-10'}));
  assert.deepEqual(await readAsOnePage(page,13,rows.slice(0,10),async()=>rows),rows);
+});
+
+test('worker completes an export dialog without clicking the report underneath it', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const {downloadTransactionExport}=require('../epos-sync-worker/report-export');
+ const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();
+ await page.setContent('<button id="launch">Export</button><button id="next">Next page</button><dialog><h2>Export transactions</h2><button id="cancel">Cancel</button><button id="save">Download report</button></dialog>');
+ await page.evaluate(()=>{
+  const dialog=document.querySelector('dialog');
+  document.querySelector('#launch').onclick=()=>dialog.showModal();
+  document.querySelector('#cancel').onclick=()=>dialog.close();
+  document.querySelector('#next').onclick=()=>{window.wrong=true};
+  document.querySelector('#save').onclick=()=>{
+    const a=document.createElement('a');a.download='Transaction_Report.csv';a.href=URL.createObjectURL(new Blob(['exported rows']));a.click();dialog.close();
+  };
+ });
+ assert.equal(await downloadTransactionExport(page),'exported rows');assert.equal(await page.evaluate(()=>!!window.wrong),false);
 });
 
 test('generated bookmarklet includes only the scoped upload token and parses as JavaScript',async()=>{

@@ -138,34 +138,61 @@ async function downloadTransactionExport(page) {
     .or(page.locator('button:has(svg[data-testid*="FileDownload"]), button:has(svg[data-testid="DownloadIcon"]), button[title*="export" i], button[aria-label*="export" i]'))
     .and(page.locator(':visible')).first();
   if (!await control.count()) return null;
-  const original = await control.elementHandle();
+  const dialog = page.getByRole('dialog').or(page.getByRole('alertdialog')).and(page.locator(':visible')).last();
+  // Only interact with a dialog opened by this export action.
+  if (await dialog.count()) throw Error('An existing dialog is covering the Epos report. No sales were saved.');
+  let file, confirmed = false;
+  const onDownload = item => { file = item; };
+  page.on('download', onDownload);
   try {
-    const pending = page.waitForEvent('download', {timeout:16000}).catch(() => null);
     await control.click({timeout:5000});
-    const csv = page.getByRole('menuitem', {name:/csv/i}).or(page.getByRole('button', {name:/^(?:export (?:as |to )?|download )?csv(?: file)?$/i})).and(page.locator(':visible')).first();
-    // Some versions download immediately, others show a CSV option.
-    const choice = await Promise.race([pending.then(() => false), csv.waitFor({timeout:2200}).then(() => true, () => false)]);
-    if (choice && !await csv.evaluate((el, original) => el === original, original)) await csv.click({timeout:5000});
-    const download = await pending;
-    if (!download) return null;
-    try {
-      if (!/\.csv$/i.test(download.suggestedFilename())) throw Error('Epos downloaded an unexpected report format.');
-      const stream = await download.createReadStream();
-      if (!stream) throw Error('Epos report download failed.');
-      const chunks = []; let length = 0;
-      for await (const chunk of stream) {
-        length += chunk.length;
-        if (length > 32 * 1024 * 1024) throw Error('Epos export exceeds the worker download size limit.');
-        chunks.push(chunk);
+    const started = Date.now();
+    for (let poll = 0; poll < 180 && !file && Date.now() - started < (confirmed ? 45000 : 9000); poll++) {
+      if (!confirmed && await dialog.count()) {
+        const body = await dialog.innerText();
+        if (/\b(?:export|download|csv)\b/i.test(body) && !/\be-?mail\b/i.test(body)) {
+          const csv = dialog.getByRole('radio', {name:/^csv(?: file)?$/i}).first();
+          if (await csv.count() && !await csv.isChecked()) await csv.check({timeout:3000});
+          const action = dialog.getByRole('button', {name:label}).or(dialog.getByRole('link', {name:label}))
+            .or(dialog.getByRole('button', {name:/^(?:generate (?:csv|report)|confirm (?:export|download)|yes,? (?:export|download))$/i})).and(page.locator(':visible')).last();
+          if (await action.count() && await action.isEnabled()) { await action.click({timeout:4000}); confirmed = true; }
+        }
+      } else if (!confirmed) {
+        const menu = page.getByRole('menuitem', {name:/csv/i}).and(page.locator(':visible')).first();
+        if (await menu.count()) { await menu.click({timeout:4000}); confirmed = true; }
       }
-      return Buffer.concat(chunks).toString('utf8');
-    } finally { await download.delete().catch(() => {}); }
-  } finally { await original?.dispose(); }
+      if (!file) await page.waitForTimeout(250);
+    }
+    if (!file) {
+      if (await dialog.count()) {
+        const close = dialog.getByRole('button', {name:/^(cancel|close|done|ok)$/i}).and(page.locator(':visible')).first();
+        if (await close.count()) await close.click({timeout:3500});
+        else await page.keyboard.press('Escape');
+        await dialog.waitFor({state:'hidden',timeout:3500}).catch(() => {
+          throw Error('Epos did not finish or close its export dialog. No sales were saved.');
+        });
+      }
+      return null;
+    }
+    if (!/\.csv$/i.test(file.suggestedFilename())) throw Error('Epos downloaded an unexpected report format.');
+    const stream = await file.createReadStream();
+    if (!stream) throw Error('Epos report download failed.');
+    const chunks = []; let length = 0;
+    for await (const chunk of stream) {
+      length += chunk.length;
+      if (length > 32 * 1024 * 1024) throw Error('Epos export exceeds the worker download size limit.');
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    page.off('download', onDownload);
+    if (file) await file.delete().catch(() => {});
+  }
 }
 async function readAsOnePage(page, count, anchors, readRows) {
   // Use this only when an offered page size fits the entire report.
   const footer = page.locator('.MuiTablePagination-root:visible').first();
-  const selector = footer.getByRole('combobox').first();
+  const selector = footer.getByRole('combobox').or(footer.locator('[aria-haspopup="listbox"], select')).and(page.locator(':visible')).first();
   if (!await selector.count()) return null;
   let sizes;
   if (await selector.evaluate(e => e.tagName === 'SELECT')) {
