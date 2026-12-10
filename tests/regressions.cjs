@@ -65,14 +65,38 @@ test('Telegram registers the Render webhook and processes an authorized status u
  await handle(req,denied);
  assert.equal(denied.statusCode,403);
  req.headers['x-telegram-bot-api-secret-token']=registration.secret_token;
- await handle(req,response());
- await handle(req,response());
- assert.equal(messages.length,1);
- assert.match(messages[0],/Worker Status/);
+ const status=response(),duplicate=response();
+ await handle(req,status);
+ await handle(req,duplicate);
+ assert.equal(status.body.method,'sendMessage');assert.equal(status.body.chat_id,'42');
+ assert.match(status.body.text,/Worker Status/);
+ assert.equal(duplicate.body,'OK');
  req.body.update_id=2;
  req.body.message.chat.id=-42;
- await handle(req,response());
- assert.equal(messages.length,1);
+ const unauthorized=response();await handle(req,unauthorized);
+ assert.equal(unauthorized.body,'OK');assert.equal(messages.length,0);
+});
+
+test('webhook login accepts the SMS code and confirms a verified report with outbound Telegram unavailable',async()=>{
+ const w=worker({env:{TELEGRAM_BOT_TOKEN:'test-token',TELEGRAM_CHAT_ID:'42'}});
+ w.context.sendTelegramMessage=async()=>{throw Error('Outbound Telegram unavailable');};
+ w.context.supabaseServerFetch=async()=>[];
+ let entered='';
+ const field={first(){return this;},or(){return this;},isVisible:async()=>false,waitFor:async()=>{},count:async()=>1,fill:async digits=>{entered=digits;}};
+ const page={goto:async()=>{},locator:()=>field,getByRole:()=>field,title:async()=>'Transactions',context:()=>({storageState:async()=>({})})};
+ w.context.getActivePage=async()=>page;
+ w.context.waitForLoginScreen=async(_,phase)=>phase==='initial'?'challenge':'report';
+ const handle=w.route('/telegram/webhook').handlers[0];
+ const secret=vm.runInContext('webhookSecret',w.context);
+ const command=async(id,text)=>{const res=response();await handle({headers:{'x-telegram-bot-api-secret-token':secret},
+   body:{update_id:id,message:{from:{id:42},chat:{id:42},text}}},res);return res.body;};
+ assert.match((await command(1,'/login')).text,/reply here with the code/i);
+ await new Promise(setImmediate);
+ assert.match((await command(2,'/status')).text,/Waiting for an SMS code: Yes/);
+ const confirmed=await command(3,'123456');
+ assert.match(confirmed.text,/report is ready/);assert.ok(!confirmed.text.includes('123456'));
+ assert.equal(entered,'123456');assert.equal(vm.runInContext('appState.isAuthenticated',w.context),true);
+ assert.equal(await command(3,'123456'),'OK');
 });
 test('sync keeps the report page size and waits for new rows on all five pages with earlier rows retained and whole-dollar amounts', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
