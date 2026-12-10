@@ -1437,7 +1437,7 @@ async function sendStepScreenshot(page, caption = '') {
   return;
 }
 
-async function handleTelegramUpdate(update) {
+async function handleTelegramUpdate(update, reply = sendTelegramMessage, webhook = false) {
   if (!update.message || !update.message.text) return;
   const fromId = String(update.message.from.id);
   const text = update.message.text.trim();
@@ -1453,10 +1453,17 @@ async function handleTelegramUpdate(update) {
   if (/^\d{4,8}$/.test(cleanDigits)) {
     if (appState.pending2FACode) {
       appState.pending2FACode.resolve(cleanDigits);
-      await sendTelegramMessage('Code received. Submitting to Epos Now.');
+      if (webhook && loginPromise) {
+        const currentLogin = loginPromise;
+        const outcome = await boundedLoginOutcome(currentLogin);
+        if (outcome === 'pending') currentLogin.then(() => sendTelegramMessage('Logged in to Epos Now. The transactions report is ready.')).catch(() => {});
+        await reply(outcome === 'ready' ? 'Logged in to Epos Now. The transactions report is ready.' :
+          outcome === 'failed' ? 'Epos login did not complete. Use /status to check the worker.' :
+          'Verification submitted. Use /status to check when the transactions report is ready.');
+      } else await reply('Code received. Submitting to Epos Now.');
       return;
     } else {
-      await sendTelegramMessage(
+      await reply(
         `⚠️ No active login session is waiting for a code right now (the previous prompt may have expired).\n\n` +
         `Type */login* to start a fresh login flow and generate a new code!`
       );
@@ -1466,7 +1473,7 @@ async function handleTelegramUpdate(update) {
 
   const cmd = text.toLowerCase();
   if (cmd === '/start' || cmd === '/help') {
-    await sendTelegramMessage(
+    await reply(
       `🤖 *Epos Now Cloud Sync Bot*\n\n` +
       `Commands:\n` +
       `• /login - Start fresh login and trigger SMS 2FA\n` +
@@ -1480,7 +1487,7 @@ async function handleTelegramUpdate(update) {
     );
   } else if (cmd === '/pause' || cmd === '/stop') {
     appState.isPaused = true;
-    await sendTelegramMessage(
+    await reply(
       `⏸️ *Scheduled Sync PAUSED*\n\n` +
       `• Background scraping and automatic 2FA prompts are stopped.\n` +
       `• No further SMS messages will be triggered.\n\n` +
@@ -1489,7 +1496,7 @@ async function handleTelegramUpdate(update) {
   } else if (cmd === '/resume') {
     appState.isPaused = false;
     appState.autoLoginRetryAfter = 0;
-    await sendTelegramMessage(`▶️ *Scheduled Sync RESUMED*\n\nAutomatic schedule is active.`);
+    await reply(`▶️ *Scheduled Sync RESUMED*\n\nAutomatic schedule is active.`);
   } else if (cmd === '/status') {
     const { hour, minute, formatted } = getLocalTimeParts();
     const isOperating = (hour >= OPERATING_START_HOUR && hour < OPERATING_END_HOUR) || (hour === OPERATING_END_HOUR && minute === 0);
@@ -1497,13 +1504,14 @@ async function handleTelegramUpdate(update) {
     const mode = appState.isPaused 
       ? '⏸️ PAUSED by user' 
       : (!isOperating ? '🌙 Sleep Mode (8pm–9am, keep-alive only)' : (isPeak ? '⚡ Peak (5-min sync)' : '🔄 Standard (15-min sync)'));
-    await sendTelegramMessage(
+    await reply(
       `📊 *Worker Status*\n\n` +
       `• Local Time: ${formatted} (${TIMEZONE})\n` +
       `• Current Mode: ${mode}\n` +
       `• Sync Paused: ${appState.isPaused ? '⏸️ YES (Use /resume)' : '▶️ Active'}\n` +
       `• Operating Hours: 9:00 AM – 8:00 PM\n` +
       `• Authenticated: ${appState.isAuthenticated ? '✅ Yes' : '⚠️ No'}\n` +
+      `• Waiting for an SMS code: ${appState.pending2FACode ? 'Yes' : 'No'}\n` +
       `• Login in progress: ${appState.isLoggingIn ? '⏳ Yes' : 'No'}\n` +
       `• Sync in progress: ${appState.isSyncing ? '⏳ Yes' : 'No'}\n` +
       `• Last Sync: ${appState.lastSyncTime || 'None yet'}\n` +
@@ -1516,25 +1524,25 @@ async function handleTelegramUpdate(update) {
     if (parts.length >= 3 && /^\d{4}-\d{2}-\d{2}$/.test(parts[1]) && /^\d{4}-\d{2}-\d{2}$/.test(parts[2])) {
       sDate = parts[1];
       eDate = parts[2];
-      await sendTelegramMessage(`⏳ Starting sync for date range ${sDate} to ${eDate} (chunked in <=31 days)...`);
+      await reply(`⏳ Starting sync for date range ${sDate} to ${eDate} (chunked in <=31 days)...`);
     } else {
-      await sendTelegramMessage('⏳ Starting sync process for today\'s live transactions...');
+      await reply('⏳ Starting sync process for today\'s live transactions...');
     }
     runSync(true, true, sDate, eDate).catch(async (e) => {
       await sendTelegramMessage(`❌ Sync failed: ${e.message}`);
     });
   } else if (cmd === '/login') {
     if (appState.isLoggingIn || appState.isSyncing || filteringReport || resettingBrowser) {
-      await sendTelegramMessage('A login or sync is in progress. Use /status to check it.');
+      await reply('A login or sync is in progress. Use /status to check it.');
     } else {
-      sendTelegramMessage('🔐 Initiating fresh login flow...').catch(console.error);
-      ensureLoggedIn(true, true).catch(async (e) => {
+      await reply('Starting Epos login. If Epos sends an SMS, reply here with the code within five minutes. You can check progress with /status.');
+      ensureLoggedIn(true, true, webhook).catch(async (e) => {
         const stackTop = e.stack ? e.stack.split('\n')[1].trim() : '';
         await sendTelegramMessage(`❌ Login error: ${e.message}\n${stackTop}`);
       });
     }
   } else if (cmd === '/screenshot') {
-    await sendTelegramMessage('📸 Capturing screenshot...');
+    await reply('📸 Capturing screenshot...');
     try {
       const page = await getActivePage();
       const buf = await page.screenshot({ fullPage: false });
@@ -1542,16 +1550,16 @@ async function handleTelegramUpdate(update) {
       const url = page.url();
       await sendTelegramPhoto(buf, `📸 ${title}\nURL: ${url}`);
     } catch (err) {
-      await sendTelegramMessage(`❌ Screenshot failed: ${err.message}`);
+      await reply(`❌ Screenshot failed: ${err.message}`);
     }
   } else if (cmd === '/screentext') {
     try {
       const page = await getActivePage();
       const text = await page.innerText('body');
       const clean = text.replace(/\n\s*\n/g, '\n').slice(0, 900);
-      await sendTelegramMessage(`📄 *Current Screen Text:*\n\n${clean}`);
+      await reply(`📄 *Current Screen Text:*\n\n${clean}`);
     } catch (err) {
-      await sendTelegramMessage(`❌ Error reading text: ${err.message}`);
+      await reply(`❌ Error reading text: ${err.message}`);
     }
   } else if (cmd.startsWith('/click ')) {
     const target = text.slice(7).trim();
@@ -1564,10 +1572,10 @@ async function handleTelegramUpdate(update) {
         const buf = await page.screenshot();
         await sendTelegramPhoto(buf, `✅ Clicked "${target}"`);
       } else {
-        await sendTelegramMessage(`⚠️ Button matching "${target}" not found on screen.`);
+        await reply(`⚠️ Button matching "${target}" not found on screen.`);
       }
     } catch (err) {
-      await sendTelegramMessage(`❌ Click error: ${err.message}`);
+      await reply(`❌ Click error: ${err.message}`);
     }
   }
 }
@@ -1584,8 +1592,13 @@ app.post('/telegram/webhook', async (req, res) => {
   recentUpdates.add(id);
   if (recentUpdates.size > 2048) recentUpdates.delete(recentUpdates.values().next().value);
   try {
-    await handleTelegramUpdate(req.body);
-    return res.send('OK');
+    let message;
+    const reply = async text => {
+      if (!message) message = { method: 'sendMessage', chat_id: TELEGRAM_CHAT_ID, text };
+      return { ok: true };
+    };
+    await handleTelegramUpdate(req.body, reply, true);
+    return message ? res.json(message) : res.send('OK');
   } catch {
     recentUpdates.delete(id);
     return res.status(500).send('Command failed');
@@ -1760,11 +1773,19 @@ async function openReport(page) {
   return waitForLoginScreen(page, 'initial');
 }
 
-async function ensureLoggedIn(force = false, isManual = false) {
+async function boundedLoginOutcome(promise) {
+  let timer;
+  try {
+    return await Promise.race([promise.then(() => 'ready', () => 'failed'),
+      new Promise(resolve => { timer = setTimeout(() => resolve('pending'), 6000); })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function ensureLoggedIn(force = false, isManual = false, webhookInstructions = false) {
   if (appState.isPaused && !isManual) throw new Error('Sync worker is paused. Type /resume to enable.');
   if (!loginPromise) {
     appState.isLoggingIn = true;
-    loginPromise = loginToReport(force, isManual).finally(() => {
+    loginPromise = loginToReport(force, isManual, webhookInstructions).finally(() => {
       loginPromise = null;
       appState.isLoggingIn = false;
     });
@@ -1772,7 +1793,7 @@ async function ensureLoggedIn(force = false, isManual = false) {
   return loginPromise;
 }
 
-async function loginToReport(force, isManual) {
+async function loginToReport(force, isManual, webhookInstructions) {
   try {
     await heartbeatPromise;
     const page = await getActivePage();
@@ -1802,7 +1823,7 @@ async function loginToReport(force, isManual) {
       await page.goto(SSO_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
       screen = await waitForLoginScreen(page, 'initial');
     }
-    let completedLogin = false;
+    let completedLogin = false, verifiedViaWebhook = false;
     if (screen === 'credentials') {
       if (!EPOS_USERNAME || !EPOS_PASSWORD) throw new Error('Configure EPOS_USERNAME and EPOS_PASSWORD in the worker environment.');
       try {
@@ -1829,8 +1850,10 @@ async function loginToReport(force, isManual) {
       try {
         [code] = await Promise.all([codePromise, (async () => {
           if (await sendCode.isVisible()) await sendCode.click();
-          const response = await sendTelegramMessage('Epos Now requires SMS verification. Reply with your code within 5 minutes.');
-          if (!response?.ok) throw new Error('Could not deliver the Telegram 2FA prompt.');
+          if (!webhookInstructions) {
+            // Outbound delivery can fail while inbound codes still arrive through the webhook.
+            await sendTelegramMessage('Epos Now requires SMS verification. Reply with your code within 5 minutes.').catch(() => {});
+          }
         })()]);
       } finally {
         appState.pending2FACode?.reject(new Error('2FA request ended.'));
@@ -1861,6 +1884,7 @@ async function loginToReport(force, isManual) {
         else await codeFields.first().press('Enter');
       }
       screen = await waitForLoginScreen(page, 'after-code');
+      verifiedViaWebhook = webhookInstructions;
       completedLogin = true;
     }
     if (screen === 'code-rejected') throw new Error('Epos Now rejected the verification code. Use /login to try again.');
@@ -1875,7 +1899,7 @@ async function loginToReport(force, isManual) {
       await supabaseServerFetch('epos_offline_alert?id=eq.1', { method: 'DELETE' });
       appState.offlineNotified = false;
     }
-    if (force || completedLogin) await sendTelegramMessage('Logged in to Epos Now. The transactions report is ready.');
+    if ((force || completedLogin) && !verifiedViaWebhook) await sendTelegramMessage('Logged in to Epos Now. The transactions report is ready.');
     return page;
   } catch (err) {
     appState.isAuthenticated = false;
