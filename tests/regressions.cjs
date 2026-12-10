@@ -419,6 +419,22 @@ test('concurrent login callers share one verification challenge, including an im
   assert.equal(vm.runInContext('appState.pending2FACode', w.context), null);
 });
 
+test('a report redirect to the Epos sign-in error page sends one offline alert and waits for manual login', async () => {
+  const w = worker();
+  let reportChecks = 0;
+  const messages = [];
+  w.context.getActivePage = async () => ({ goto: () => assert.fail('a sync must never start login') });
+  w.context.openReport = async () => { reportChecks++; return 'sso-error'; };
+  w.context.supabaseServerFetch = async () => [{ id: 1 }];
+  w.context.sendTelegramMessage = async msg => messages.push(msg);
+  await w.context.runSync();
+  await w.context.runSync();
+  await assert.rejects(w.context.runSync(true, false), { code: 'EPOS_OFFLINE' });
+  assert.equal(reportChecks, 2);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /offline.*\/login/i);
+});
+
 test('an SSO error uses the sign-in portal once and an unverified dashboard never saves a session', async () => {
   let saves = 0;
   const w = worker({ sessionStore: { save: async () => { saves++; } } });

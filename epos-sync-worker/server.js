@@ -1786,8 +1786,10 @@ async function loginToReport(force, isManual) {
     if (screen !== 'report') {
       appState.isAuthenticated = false;
       if (!isManual) {
-        if (['credentials', 'challenge', 'credentials-rejected', 'code-rejected'].includes(screen)) {
-          const error = new Error('Epos requires sign-in. Send /login in Telegram, then sync again.');
+        if (['credentials', 'challenge', 'credentials-rejected', 'code-rejected', 'sso-error'].includes(screen)) {
+          const error = new Error(screen === 'sso-error'
+            ? 'Epos redirected the report to its sign-in error page. Send /login in Telegram to reconnect.'
+            : 'Epos requires sign-in. Send /login in Telegram, then sync again.');
           error.code = 'EPOS_OFFLINE';
           throw error;
         }
