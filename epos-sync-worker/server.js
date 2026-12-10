@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { createSessionStore } = require('./session-store');
+const { parseTransactionExport, downloadTransactionExport, readAsOnePage } = require('./report-export');
 
 function numberOrDefault(value, fallback = 0) {
   if (value === null || value === undefined || value === '') return fallback;
@@ -2359,9 +2360,25 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
         return null;
       }
       control.setAttribute('data-epos-sync-next', 'active');
-      return {rangeText, nextStart: range ? Number(range[2]) + 1 : null};
+      return {rangeText, nextStart: range ? Number(range[2]) + 1 : null, total: range ? Number(range[3]) : null};
     }, {parsedRows: pageRows.length, collected: seenIds.size});
     if (!navigation) break;
+    if (pageNum === 1 && navigation.total && expectedFrom && expectedTo && pageRows.every(r => r.eposId)) {
+      const csv = await downloadTransactionExport(page);
+      if (csv !== null) {
+        allTxList = parseTransactionExport(csv, {from: expectedFrom, to: expectedTo, count: navigation.total, anchors: pageRows});
+        console.log('[EposScrape] Verified report export against the footer and first page:', allTxList.length, 'transactions.');
+        break;
+      }
+      const singlePage = await readAsOnePage(page, navigation.total, pageRows, readRows);
+      if (singlePage) {
+        if (singlePage.some(r => r.date < expectedFrom || r.date > expectedTo))
+          throw Error('Epos returned transactions outside the selected range. Sales were not saved.');
+        allTxList = singlePage;
+        console.log('[EposScrape] Verified all', allTxList.length, 'distinct transactions on one report page.');
+        break;
+      }
+    }
     const button = page.locator('[data-epos-sync-next="active"]').first();
     await button.click({timeout:10000});
     await page.evaluate(() => document.querySelector('[data-epos-sync-next="active"]')?.removeAttribute('data-epos-sync-next'));
