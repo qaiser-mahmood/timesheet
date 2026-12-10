@@ -73,7 +73,7 @@ test('Telegram registers the Render webhook and processes an authorized status u
  await handle(req,response());
  assert.equal(messages.length,1);
 });
-test('sync keeps the report page size and waits for new rows on all five pages of a 42-entry report', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+test('sync keeps the report page size and waits for new rows on all five pages with earlier rows retained and whole-dollar amounts', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
  const browser=await chromium.launch();
  t.after(()=>browser.close());
@@ -81,8 +81,8 @@ test('sync keeps the report page size and waits for new rows on all five pages o
  await page.setContent('<button id="decoy">Show more</button><table><tbody></tbody></table><div class="MuiTablePagination-root"><select aria-label="rows per page"><option>10</option><option>100</option></select><span class="MuiTablePagination-displayedRows"></span><button aria-label="Next page">Next</button></div>');
  await page.evaluate(()=>{
   function render(start,end){
-   document.querySelector('tbody').innerHTML=Array.from({length:end-start+1},(_,i)=>
-    '<tr data-id="'+(start+i)+'"><th scope="row">Sale</th><td>2026-12-09 10:00 $2.00 Cash</td></tr>').join('');
+   document.querySelector('tbody').innerHTML+=Array.from({length:end-start+1},(_,i)=>
+    '<tr data-id="'+(start+i)+'"><th scope="row">Sale</th><td>2026-12-09 10:00 $2 Cash</td></tr>').join('');
    document.querySelector('span').textContent=start+'–'+end+' of 42';
   }
   render(1,10);

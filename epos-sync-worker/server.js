@@ -2076,7 +2076,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
 
   // Keep the report's selected page size so its footer and rows describe the same page.
   let allTxList = [];
-  const seenIds = new Set();
+  const seenIds = new Map();
   let pageNum = 0;
   const maxPages = 1000; // Abort before saving if this safety limit is reached.
 
@@ -2183,8 +2183,8 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
               if (tMatch) timeStr = tMatch[1];
             }
             else if (f.includes('amount') || f.includes('total') || f.includes('value')) {
-              const m = t.match(/([0-9]+\.[0-9]{2})/);
-              if (m) amountVal = parseFloat(m[1]);
+              const m = t.replace(/,/g, '').match(/^\s*(-?)\s*[$£€]?\s*(-?\d+(?:\.\d{1,2})?)\s*$/);
+              if (m) amountVal = Number(m[1] + m[2]);
             }
             else if (f.includes('pay') || f.includes('tender') || f.includes('method')) payStr = t;
             else if (f.includes('staff')) staffStr = t;
@@ -2196,8 +2196,10 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
             if (tM) timeStr = tM[1];
           }
           if (amountVal === null) {
-            const aM = rText.match(/(?:[\$£€]\s*)?([0-9]+\.[0-9]{2})/);
-            if (aM) amountVal = parseFloat(aM[1]);
+            const currency = rText.match(/(-?)\s*[$£€]\s*(-?\d[\d,]*(?:\.\d{1,2})?)/);
+            const decimal = rText.match(/\b(\d+\.\d{2})\b/);
+            if (currency) amountVal = Number((currency[1] + currency[2]).replace(/,/g, ''));
+            else if (decimal) amountVal = Number(decimal[1]);
           }
           if (!payStr) {
             if (/\bcash\b/i.test(rText)) payStr = 'Cash';
@@ -2318,7 +2320,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     for (const r of pageRows) {
       const uniqueKey = keyFor(r);
       if (!seenIds.has(uniqueKey)) {
-        seenIds.add(uniqueKey);
+        seenIds.set(uniqueKey, r.raw);
         allTxList.push(r);
         addedThisPage++;
       }
@@ -2363,6 +2365,7 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
     await page.evaluate(() => document.querySelector('[data-epos-sync-next="active"]')?.removeAttribute('data-epos-sync-next'));
     const deadline = Date.now() + 30000;
     let footerAdvanced = false;
+    let counts;
     for (let attempt = 0; attempt < 85 && Date.now() < deadline; attempt++) {
       await page.waitForTimeout(350);
       let expectedCount = null;
@@ -2379,11 +2382,28 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       }
       const candidate = await readRows();
       const fresh = candidate.filter(r => !seenIds.has(keyFor(r)));
-      if (!fresh.length || (expectedCount !== null && (candidate.length !== expectedCount || fresh.length !== expectedCount))) continue;
-      nextRows = candidate;
+      counts = { expected: expectedCount, parsed: candidate.length, newRows: fresh.length,
+        withId: candidate.filter(r => r.eposId).length,
+        previousIdDifferentText: candidate.filter(r => seenIds.has(keyFor(r)) && seenIds.get(keyFor(r)) !== r.raw).length };
+      if (!fresh.length || (expectedCount !== null && fresh.length !== expectedCount)) continue;
+      // Some grids retain earlier pages in the DOM. Only the new rows belong to this footer range.
+      nextRows = expectedCount === null ? candidate : fresh;
       break;
     }
     if (!nextRows) {
+      if (footerAdvanced && counts) {
+        const dom = await page.evaluate(() => {
+          const rows = Array.from(document.querySelectorAll('.MuiDataGrid-row, tr[data-id], [role="row"], table tbody tr'))
+            .filter(r => r.getClientRects().length && !r.closest('thead'));
+          return { visibleRows: rows.length, gridIds: rows.filter(r => r.hasAttribute('data-id')).length,
+            decimalAmounts: rows.filter(r => /\d+\.\d{2}\b/.test(r.innerText)).length,
+            currencyAmounts: rows.filter(r => /[$£€]\s*[-\d]/.test(r.innerText)).length,
+            timeLabels: rows.filter(r => /\d{1,2}:\d{2}/.test(r.innerText)).length,
+            fields: Array.from(new Set(rows.flatMap(r => Array.from(r.querySelectorAll('[data-field]'),
+              c => c.getAttribute('data-field')).filter(f => /^[a-zA-Z_]{1,35}$/.test(f))))).slice(0,25) };
+        });
+        console.warn('[EposScrape] Page transition counts:', JSON.stringify({...counts, ...dom}));
+      }
       const detail = footerAdvanced ? 'footer advanced but the new transaction rows were not readable' : 'pagination did not advance to readable new transactions';
       throw new Error(`Epos ${detail} after ${navigation.rangeText}. Partial sales were not saved.`);
     }
