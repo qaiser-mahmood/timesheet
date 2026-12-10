@@ -747,6 +747,23 @@ test('worker can verify one complete page when export is unavailable', {skip:pro
  assert.deepEqual(await readAsOnePage(page,13,rows.slice(0,10),async()=>rows),rows);
 });
 
+test('worker completes an export dialog without clicking the report underneath it', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const {downloadTransactionExport}=require('../epos-sync-worker/report-export');
+ const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();
+ await page.setContent('<button id="launch">Export</button><button id="next">Next page</button><dialog><h2>Export transactions</h2><button id="cancel">Cancel</button><button id="save">Download report</button></dialog>');
+ await page.evaluate(()=>{
+  const dialog=document.querySelector('dialog');
+  document.querySelector('#launch').onclick=()=>dialog.showModal();
+  document.querySelector('#cancel').onclick=()=>dialog.close();
+  document.querySelector('#next').onclick=()=>{window.wrong=true};
+  document.querySelector('#save').onclick=()=>{
+    const a=document.createElement('a');a.download='Transaction_Report.csv';a.href=URL.createObjectURL(new Blob(['exported rows']));a.click();dialog.close();
+  };
+ });
+ assert.equal(await downloadTransactionExport(page),'exported rows');assert.equal(await page.evaluate(()=>!!window.wrong),false);
+});
+
 test('generated bookmarklet includes only the scoped upload token and parses as JavaScript',async()=>{
  const c={auth:{currentUser:{email:'manager',getIdToken:async()=> 'manager-secret'}},isAuthorizedEmail:()=>true,EPOS_WORKER_URL:'https://example.invalid',fetch:async()=>({ok:true,json:async()=>({token:'upload-token'})})};
  vm.createContext(c);vm.runInContext(sourceBetween(html,'        async function getBookmarkletCodeString(', '        async function openEposModal('),c);
