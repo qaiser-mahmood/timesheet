@@ -1,5 +1,79 @@
 'use strict';
 
+const observedReports = new WeakMap();
+function observeReportCounts(page) {
+  if (observedReports.has(page)) return;
+  const state = { generation: 0, counts: [] };
+  observedReports.set(page, state);
+  page.on('framenavigated', frame => {
+    if (frame === page.mainFrame()) { state.generation++; state.counts = []; }
+  });
+  page.on('response', async res => {
+    const generation = state.generation;
+    try {
+      const url = new URL(res.url());
+      if (url.protocol !== 'https:' || !/(?:^|\.)(?:eposnowhq|eposnow)\.com$/i.test(url.hostname) ||
+          !/transaction/i.test(url.pathname) || res.status() !== 200 ||
+          !/json/i.test(res.headers()['content-type'] || '') || Number(res.headers()['content-length']) > 4000000) return;
+      const bytes = await res.body();
+      if (bytes.length > 4000000 || generation !== state.generation) return;
+      const payload = JSON.parse(bytes.toString('utf8'));
+      const result = transactionPageCount(payload);
+      if (result) state.counts = [result, ...state.counts].slice(0, 5);
+    } catch { /* Report metadata is optional. Never log response bodies or headers. */ }
+  });
+}
+function transactionPageCount(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  for (const scope of [payload, payload.data, payload.result]) {
+    if (!scope || typeof scope !== 'object') continue;
+    const rows = [scope.transactions, scope.items, scope.results, scope.data].find(Array.isArray);
+    const value = scope.totalCount ?? scope.totalRecords ?? scope.totalItems ?? scope.pagination?.totalCount ?? scope.pagination?.totalItems;
+    if (!Array.isArray(rows) || !rows.length || !Number.isSafeInteger(value) || value < rows.length) continue;
+    if (!rows.every(r => r && /^\d+$/.test(r.transactionId ?? r.TransactionId ?? '') && (r.date || r.Date))) continue;
+    return {total: value, ids:new Set(rows.map(r => String(r.transactionId ?? r.TransactionId)))};
+  }
+}
+function observedCount(page, anchors) {
+  if (!anchors.length) return null;
+  const totals = new Set((observedReports.get(page)?.counts || [])
+    .filter(r => anchors.every(a => a.eposId && r.ids.has(a.eposId))).map(r => r.total));
+  return totals.size === 1 ? [...totals][0] : null;
+}
+
+// Executed in the report tab. Read the range independently of the Next control.
+function reportNavigation({parsedRows, collected, rangeOnly, priorTotal}) {
+  const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const root = document.querySelector('main, [role="main"]') || document.body;
+  const footer = Array.from(root.querySelectorAll('.MuiTablePagination-root, .MuiDataGrid-footerContainer')).find(visible);
+  const labelRange = /(?:^|\b)(\d+)\s*(?:[-–—]|to)\s*(\d+)\s*(?:of|\/)\s*(\d+)(?!\d)/i;
+  const texts = Array.from(root.querySelectorAll('[role="status"], [aria-live], nav[aria-label], .MuiTablePagination-displayedRows, p, span'))
+    .filter(visible).map(el => (el.innerText || '').trim().replace(/,/g,'')).filter(t => t.length < 100);
+  const matches = texts.map(t => /^(?:showing\s+)?\d+\s*(?:[-–—]|to)\s*\d+\s*(?:of|\/)\s*\d+(?:\s+(?:transactions?|rows?|entries|results?))?\.?$/i.test(t) && t.match(labelRange)).filter(Boolean);
+  const range = (footer?.innerText || '').replace(/,/g,'').match(labelRange) ||
+    (new Set(matches.map(m=>m.slice(1).join('/'))).size === 1 ? matches[0] : null);
+  if (rangeOnly) return range ? {start:Number(range[1]),end:Number(range[2])} : null;
+  const totalLabels = texts.map(t => t.match(/^(?:total\s+)?(\d+)\s+transactions?(?:\s+in total)?$/i) ||
+    t.match(/^total transactions?\s*[:(]?\s*(\d+)\)?$/i)).filter(Boolean);
+  const explicit = new Set(totalLabels.map(m => Number(m[1])));
+  const total = range ? Number(range[3]) : explicit.size === 1 ? [...explicit][0] : priorTotal;
+  const rangeText = range ? range[0] : 'unknown range';
+  const issue = range && (parsedRows !== Number(range[2])-Number(range[1])+1 || collected !== Number(range[2]))
+    ? 'Epos displayed ' + rangeText + ', but the readable transaction count did not match.' : null;
+  if (!issue && total != null && collected === total && (!range || Number(range[2]) === total)) return null;
+  const names = el => [el.getAttribute('aria-label'), el.title, el.innerText].filter(Boolean);
+  const buttons = Array.from(root.querySelectorAll('button, [role="button"], a[rel="next"]')).filter(visible);
+  const next = btn => names(btn).some(n => /^(?:go to (?:the )?)?next(?: page)?$/i.test(n.trim())) ||
+    (footer?.contains(btn) && btn.querySelector('svg[data-testid="KeyboardArrowRightIcon"], svg[data-testid="NavigateNextIcon"]'));
+  const control = buttons.find(b => footer?.contains(b) && next(b)) ||
+    buttons.find(b => names(b).some(n => /^(?:go to (?:the )?)?next page$/i.test(n.trim()))) ||
+    buttons.find(b => b.matches('a[rel="next"]') && b.closest('nav[aria-label*="pagination" i]') && b.origin === location.origin && b.pathname === location.pathname) ||
+    (!footer && buttons.find(b => names(b).some(n => /^(?:load|show) more(?: transactions)?$|^more transactions$/i.test(n.trim()))));
+  const unavailable = !control || control.disabled || control.getAttribute('aria-disabled') === 'true';
+  if (!unavailable) control.setAttribute('data-epos-sync-next','active');
+  return {total, rangeText, issue, unavailable:!!unavailable, nextStart: range ? Number(range[2])+1 : null};
+}
+
 // Read the standard Transactions export. Keep IDs as strings and ignore customer/staff columns.
 function csvRecords(text) {
   const records = [];
@@ -122,4 +196,4 @@ async function readAsOnePage(page, count, anchors, readRows) {
   } while (Date.now() < deadline);
   throw Error('Epos did not display the complete report at the selected page size. Partial sales were not saved.');
 }
-module.exports = {parseTransactionExport, downloadTransactionExport, readAsOnePage};
+module.exports = {parseTransactionExport, downloadTransactionExport, readAsOnePage, observeReportCounts, observedCount, transactionPageCount, reportNavigation};
