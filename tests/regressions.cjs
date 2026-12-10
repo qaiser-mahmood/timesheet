@@ -532,7 +532,7 @@ test('a row with a month name followed by a time uses the report year', async ()
   const document = { querySelector: () => null, querySelectorAll: selector => selector.startsWith('.MuiDataGrid-row') ? [row] : [] };
   const locator = { first() { return this; }, count: async () => 0 };
   const page = { locator: () => locator,
-    evaluate: (fn, args) => vm.runInNewContext('(' + fn.toString() + ')(args)', { document, args }) };
+    evaluate: (fn, args) => fn.name === 'reportNavigation' ? null : vm.runInNewContext('(' + fn.toString() + ')(args)', { document, args }) };
   const result = await w.context.scrapeAndSaveCurrentPage(page, 'today', false, date, date);
   assert.equal(result.daysBatch[0].date, date);
   assert.equal(result.daysBatch[0].hourly['09:00'], 12);
@@ -668,6 +668,49 @@ test('worker saves a complete native export when Epos Next only changes the foot
  assert.equal(r.totalTx,count);assert.equal(r.daysBatch[0].totalSales,91);assert.equal(r.daysBatch[0].cashSales,49);
  assert.equal(writes[1].length,13);assert.equal(writes[1][12].id,'epos_9012');
  assert.equal(await page.locator('.MuiTablePagination-root span').innerText(),'1–10 of 13');
+ for (const controls of [
+   '<div class="MuiTablePagination-root">1–10 of 13</div>',
+   '<div class="MuiTablePagination-root">1–10 of 13<button disabled aria-label="Next page">Next</button></div>',
+   '<p role="status">Showing 1 to 10 of 13 entries</p><button hidden aria-label="Next page">Next</button>',
+   '<span>13 transactions</span>']) {
+   await page.evaluate(markup=>{
+     document.querySelector('#controls')?.remove();
+     document.querySelector('.MuiTablePagination-root')?.remove();
+     const el=document.createElement('section');el.id='controls';el.innerHTML=markup;document.body.append(el);
+   },controls);
+   writes.length=0;
+   assert.equal((await w.context.scrapeAndSaveCurrentPage(page,'export',false,dt,dt)).totalTx,count);
+   assert.equal(writes[1].length,count);
+ }
+ await page.locator('#controls').evaluate(el=>el.remove());
+ writes.length=0;
+ await assert.rejects(w.context.scrapeAndSaveCurrentPage(page,'export',false,dt,dt), /complete transaction count/);
+ assert.equal(writes.length,0);
+});
+
+test('report metadata supplies an independent count only for matching transaction IDs on the same navigation', async () => {
+ const {EventEmitter}=require('node:events');
+ const {observeReportCounts,observedCount}=require('../epos-sync-worker/report-export');
+ const page=new EventEmitter();page.mainFrame=()=>page;
+ observeReportCounts(page);
+ const reply=(host,payload)=>({url:()=>host+'/transactions',status:()=>200,headers:()=>({'content-type':'application/json'}),body:async()=>Buffer.from(JSON.stringify(payload))});
+ const payload={data:{items:[{transactionId:'123',date:'2026-12-10'}],totalCount:69}};
+ const anchors=[{eposId:'123'}];
+ page.emit('response',reply('https://elsewhere.example',payload));await new Promise(setImmediate);
+ assert.equal(observedCount(page,anchors),null);
+ page.emit('response',reply('https://reporting.eposnowhq.com',payload));await new Promise(setImmediate);
+ assert.equal(observedCount(page,anchors),69);assert.equal(observedCount(page,[{eposId:'999'}]),null);
+ page.emit('framenavigated',page);assert.equal(observedCount(page,anchors),null);
+});
+
+test('a loading report header is not treated as an empty or failed day', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();
+ await page.setContent('<main><table><thead><tr role="row"><th>Amount</th></tr></thead><tbody></tbody></table><p>1 transaction</p></main>');
+ await page.evaluate(()=>setTimeout(()=>{ document.querySelector('tbody').innerHTML='<tr data-id="123"><td>2026-12-10 13:00 $12.00 Card</td></tr>'; },750));
+ const w=worker();const writes=[];w.context.fetch=async(url,opts)=>{writes.push(JSON.parse(opts.body));return dbResponse()};
+ const result=await w.context.scrapeAndSaveCurrentPage(page,'loading',false,'2026-12-10','2026-12-10');
+ assert.equal(result.totalTx,1);assert.equal(writes[1][0].amount,12);
 });
 
 test('worker can verify one complete page when export is unavailable', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
@@ -916,7 +959,7 @@ test('pagination ignores unrelated arrows and detects appended transaction rows'
  const page = await browser.newPage();
  await page.setContent(`<button aria-label="Next month" onclick="window.wrong=true">Next</button>
   <table><tbody><tr data-id="first"><td>2026-12-06 10:10 $10.00 Card</td></tr></tbody></table>
-  <button id="more">Load more transactions</button>`);
+  <span>2 transactions</span><button id="more">Load more transactions</button>`);
  await page.evaluate(() => document.querySelector('#more').onclick = () => {
    document.querySelector('tbody').insertAdjacentHTML('beforeend','<tr data-id="second"><td>2026-12-06 12:30 $15.00 Cash</td></tr>');
    document.querySelector('#more').remove();
