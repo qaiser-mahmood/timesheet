@@ -98,6 +98,15 @@ test('webhook login accepts the SMS code and confirms a verified report with out
  assert.equal(entered,'123456');assert.equal(vm.runInContext('appState.isAuthenticated',w.context),true);
  assert.equal(await command(3,'123456'),'OK');
 });
+test('failed screenshot delivery returns dialog labels instead of a permanent capturing message',async()=>{
+ const w=worker({env:{TELEGRAM_CHAT_ID:'42',TELEGRAM_BOT_TOKEN:'test-token'}});
+ w.context.getActivePage=async()=>({screenshot:async()=>Buffer.from('fixture'),title:async()=>'Reporting',url:()=>'https://example.invalid/report'});
+ w.context.sendTelegramPhoto=async()=>undefined;
+ w.context.getDialogLabels=async()=>'Open dialog: Export report. Buttons: Cancel, Download';
+ const res=response();await w.route('/telegram/webhook').handlers[0]({headers:{'x-telegram-bot-api-secret-token':vm.runInContext('webhookSecret',w.context)},
+   body:{update_id:7,message:{from:{id:42},chat:{id:42},text:'/screenshot'}}},res);
+ assert.match(res.body.text,/could not deliver.*Cancel, Download/);assert.doesNotMatch(res.body.text,/Capturing/);
+});
 test('sync keeps the report page size and waits for new rows on all five pages with earlier rows retained and whole-dollar amounts', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
  const browser=await chromium.launch();

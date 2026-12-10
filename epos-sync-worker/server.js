@@ -1542,19 +1542,25 @@ async function handleTelegramUpdate(update, reply = sendTelegramMessage, webhook
       });
     }
   } else if (cmd === '/screenshot') {
-    await reply('📸 Capturing screenshot...');
+    if (!webhook) await reply('📸 Capturing screenshot...');
     try {
       const page = await getActivePage();
-      const buf = await page.screenshot({ fullPage: false });
+      const buf = await page.screenshot({ fullPage: false, timeout:5000 });
       const title = await page.title().catch(() => 'Epos Now');
-      const url = page.url();
-      await sendTelegramPhoto(buf, `📸 ${title}\nURL: ${url}`);
+      const url = page.url().split(/[?#]/)[0];
+      const sent = await sendTelegramPhoto(buf, `📸 ${title}\nURL: ${url}`);
+      if (!sent?.ok) {
+        const labels = await getDialogLabels(page);
+        await reply('Telegram could not deliver the screenshot. ' + (labels || 'No dialog is open. Use /screentext for the current report.'));
+      }
     } catch (err) {
       await reply(`❌ Screenshot failed: ${err.message}`);
     }
   } else if (cmd === '/screentext') {
     try {
       const page = await getActivePage();
+      const labels = await getDialogLabels(page);
+      if (labels) { await reply(labels); return; }
       const text = await page.innerText('body');
       const clean = text.replace(/\n\s*\n/g, '\n').slice(0, 900);
       await reply(`📄 *Current Screen Text:*\n\n${clean}`);
@@ -1578,6 +1584,18 @@ async function handleTelegramUpdate(update, reply = sendTelegramMessage, webhook
       await reply(`❌ Click error: ${err.message}`);
     }
   }
+}
+
+async function getDialogLabels(page) {
+  const dialog = page.locator('[role="dialog"]:visible, [role="alertdialog"]:visible, dialog[open]:visible').last();
+  if (!await dialog.count()) return '';
+  return dialog.evaluate(el => {
+    const clean = s => String(s || '').replace(/\s+/g,' ').trim().slice(0,90);
+    const title = clean(el.querySelector('h1,h2,h3,[role="heading"]')?.textContent || el.getAttribute('aria-label'));
+    const buttons = Array.from(el.querySelectorAll('button,[role="button"]')).filter(b=>b.getClientRects().length)
+      .map(b=>clean(b.getAttribute('aria-label') || b.innerText)).filter(Boolean).slice(0,8);
+    return 'Open dialog: ' + (title || '(untitled)') + '. Buttons: ' + (buttons.join(', ') || '(none visible)');
+  });
 }
 
 const webhookSecret = crypto.createHmac('sha256', TELEGRAM_BOT_TOKEN).update('telegram-webhook-v1').digest('hex');
@@ -2397,7 +2415,10 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       throw Error('Epos could not verify the complete transaction count using its export, report total or page controls. Partial sales were not saved.');
     }
     const button = page.locator('[data-epos-sync-next="active"]').first();
-    await button.click({timeout:10000});
+    try { await button.click({timeout:10000}); }
+    catch {
+      throw Error('Epos did not make the next page accessible. The worker could not verify the complete report, so no sales were saved.');
+    }
     await page.evaluate(() => document.querySelector('[data-epos-sync-next="active"]')?.removeAttribute('data-epos-sync-next'));
     const deadline = Date.now() + 30000;
     let footerAdvanced = false;

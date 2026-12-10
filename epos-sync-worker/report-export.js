@@ -150,8 +150,11 @@ async function downloadTransactionExport(page) {
     for (let poll = 0; poll < 180 && !file && Date.now() - started < (confirmed ? 45000 : 9000); poll++) {
       if (!confirmed && await dialog.count()) {
         const body = await dialog.innerText();
-        if (/\b(?:export|download|csv)\b/i.test(body) && !/(?:send|deliver)(?: the)? (?:file |export |report )?(?:to |by |via )?(?:an? )?e-?mail/i.test(body)) {
-          const action = dialog.getByRole('button', {name:label}).or(dialog.getByRole('link', {name:label})).and(page.locator(':visible')).last();
+        if (/\b(?:export|download|csv)\b/i.test(body) && !/\be-?mail\b/i.test(body)) {
+          const csv = dialog.getByRole('radio', {name:/^csv(?: file)?$/i}).first();
+          if (await csv.count() && !await csv.isChecked()) await csv.check({timeout:3000});
+          const action = dialog.getByRole('button', {name:label}).or(dialog.getByRole('link', {name:label}))
+            .or(dialog.getByRole('button', {name:/^(?:generate (?:csv|report)|confirm (?:export|download)|yes,? (?:export|download))$/i})).and(page.locator(':visible')).last();
           if (await action.count() && await action.isEnabled()) { await action.click({timeout:4000}); confirmed = true; }
         }
       } else if (!confirmed) {
