@@ -703,6 +703,16 @@ test('report metadata supplies an independent count only for matching transactio
  page.emit('framenavigated',page);assert.equal(observedCount(page,anchors),null);
 });
 
+test('a loading report header is not treated as an empty or failed day', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
+ const {chromium}=require('../epos-sync-worker/node_modules/playwright');
+ const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();
+ await page.setContent('<main><table><thead><tr role="row"><th>Amount</th></tr></thead><tbody></tbody></table><p>1 transaction</p></main>');
+ await page.evaluate(()=>setTimeout(()=>{ document.querySelector('tbody').innerHTML='<tr data-id="123"><td>2026-12-10 13:00 $12.00 Card</td></tr>'; },750));
+ const w=worker();const writes=[];w.context.fetch=async(url,opts)=>{writes.push(JSON.parse(opts.body));return dbResponse()};
+ const result=await w.context.scrapeAndSaveCurrentPage(page,'loading',false,'2026-12-10','2026-12-10');
+ assert.equal(result.totalTx,1);assert.equal(writes[1][0].amount,12);
+});
+
 test('worker can verify one complete page when export is unavailable', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
  const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();

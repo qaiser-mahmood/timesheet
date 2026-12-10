@@ -2302,8 +2302,18 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       await page.waitForSelector('.MuiDataGrid-row, tr[data-id], [role="row"], table tbody tr', { timeout: 8000 }).catch(() => {});
     }
 
-    const pageRows = nextRows || await readRows();
+    let pageRows = nextRows || await readRows();
     nextRows = null;
+    if (!pageRows.length && pageNum === 1 && typeof page.waitForFunction === 'function') {
+      // The grid header can mount before any transactions or the empty-state message.
+      const deadline = Date.now() + 12000;
+      const empty = page.getByText(/^(?:no transaction found|no (?:rows|results|data|records|transactions)(?: (?:found|available|to (?:display|show)))?|0\s*[–-]\s*0 of 0)[.!]?$/i).first();
+      for (let attempt = 0; attempt < 30 && Date.now() < deadline && !pageRows.length; attempt++) {
+        if (await empty.isVisible() && !await page.locator('[aria-busy="true"]:visible, [role="progressbar"]:visible').count()) break;
+        await page.waitForTimeout(400);
+        pageRows = await readRows();
+      }
+    }
     const dates = [...new Set(pageRows.map(r => r.date))].sort();
     if (dates.length) console.log(`[EposScrape] Page ${pageNum} dates: ${dates[0]} to ${dates[dates.length - 1]}`);
     if (pageNum === 1 && expectedFrom && expectedTo && dates.length && dates.every(d => d < expectedFrom || d > expectedTo)) {
