@@ -2286,14 +2286,19 @@ async function scrapeAndSaveCurrentPage(page, chunkLabel = '', notifyTelegram = 
       ingest(extractMountedRows());
 
       // If virtual scroller exists (MUI DataGrid), scroll down incrementally to mount all virtualized rows
-      const mountedRow = document.querySelector('.MuiDataGrid-row, tr[data-id], tbody tr, [role="rowgroup"] [role="row"]');
-      let scroller = mountedRow?.parentElement;
+      const mountedRow = document.querySelector('.MuiDataGrid-row, tr[data-id], tbody tr') ||
+        document.querySelector('[role="rowgroup"] [role="row"]');
+      const virtual = mountedRow?.closest?.('.MuiDataGrid-root')?.querySelector('.MuiDataGrid-virtualScroller');
+      let scroller = virtual && virtual.scrollHeight > virtual.clientHeight + 1 ? virtual : mountedRow?.parentElement;
       while (scroller && scroller !== document.documentElement) {
         if (scroller.clientHeight && scroller.scrollHeight > scroller.clientHeight + 1 &&
-            /^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY)) break;
+            (scroller === virtual || /^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY))) break;
         scroller = scroller.parentElement;
       }
       if (scroller && scroller !== document.documentElement) {
+        scroller.scrollTop = 0;
+        await new Promise(r => setTimeout(r, 70));
+        ingest(extractMountedRows());
         const step = Math.max(1, Math.floor(scroller.clientHeight * 0.7));
         const maxScroll = scroller.scrollHeight;
         for (let top = step; top <= maxScroll + step; top += step) {
@@ -2852,6 +2857,13 @@ cron.schedule('*/10 * * * *', () => {
 // ----------------------------------------------------
 // Start Application
 // ----------------------------------------------------
+async function resumeSavedReport() {
+  const {hour} = getLocalTimeParts();
+  if (hour < OPERATING_START_HOUR || hour >= OPERATING_END_HOUR || appState.isPaused ||
+      !process.env.EPOS_SESSION_BUCKET || !process.env.EPOS_SESSION_KEY) return;
+  if ((await supabaseServerFetch('epos_offline_alert?id=eq.1&select=id'))?.length || !await sessionStore.load()) return;
+  if (!appState.lastSyncTime && !appState.isSyncing && !appState.isLoggingIn) await runSync(false, false);
+}
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`=============================================`);
   console.log(`Epos Now Sync Worker listening on port ${PORT}`);
@@ -2863,6 +2875,6 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`=============================================`);
 
   startTelegram();
-
+  setTimeout(() => resumeSavedReport().catch(() => console.warn('[EposSync] Could not resume the saved report; the regular schedule remains active.')), 20000);
 
 });

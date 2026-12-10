@@ -12,12 +12,24 @@ function observeReportCounts(page) {
     const generation = state.generation;
     try {
       const url = new URL(res.url());
+      if (page.url?.().startsWith('https://reporting.eposnowhq.com/transactions') &&
+          /^(?:xhr|fetch)$/.test(res.request?.().resourceType()) && /transaction|report|export/i.test(url.pathname)) {
+        const kind = /export/i.test(url.pathname) ? 'export' : /transaction/i.test(url.pathname) ? 'transactions' : 'report';
+        const domain = url.hostname.replace(/[^.]+(?=\.[^.]+\.[^.]+$)/,'service').split('.').slice(-3).join('.');
+        console.log('[EposSource] Report request:', kind, domain, res.status(), (res.headers()['content-type'] || '').split(';')[0]);
+      }
       if (url.protocol !== 'https:' || !/(?:^|\.)(?:eposnowhq|eposnow)\.com$/i.test(url.hostname) ||
           !/transaction/i.test(url.pathname) || res.status() !== 200 ||
           !/json/i.test(res.headers()['content-type'] || '') || Number(res.headers()['content-length']) > 4000000) return;
       const bytes = await res.body();
       if (bytes.length > 4000000 || generation !== state.generation) return;
       const payload = JSON.parse(bytes.toString('utf8'));
+      const fields = obj => Object.keys(obj && typeof obj === 'object' ? obj : {}).filter(k =>
+        /^(?:transaction|id|date|time|amount|value|tax|tender|payment|page|limit|offset|size|total|count|record|data|result|list|item|sale|gross|net|currency|location|device|name|type|method|details|status|meta|has|more|next|created|at|summary|response|number|entries|s|_)+$/i.test(k)).slice(0,30);
+      const groups = [payload, payload?.data, payload?.result].filter(Boolean).flatMap(obj =>
+        Array.isArray(obj) ? [obj] : Object.values(obj).filter(Array.isArray));
+      console.log('[EposSource] Report structure:', JSON.stringify({fields:fields(payload),
+        dataFields:fields(payload?.data), lists:groups.slice(0,4).map(list=>({count:list.length,fields:fields(list[0])}))}));
       const result = transactionPageCount(payload);
       if (result) state.counts = [result, ...state.counts].slice(0, 5);
     } catch { /* Report metadata is optional. Never log response bodies or headers. */ }
@@ -141,7 +153,7 @@ async function downloadTransactionExport(page) {
   const dialog = page.getByRole('dialog').or(page.getByRole('alertdialog')).and(page.locator(':visible')).last();
   // Only interact with a dialog opened by this export action.
   if (await dialog.count()) throw Error('An existing dialog is covering the Epos report. No sales were saved.');
-  let file, confirmed = false;
+  let file, confirmed = false, described = false;
   const onDownload = item => { file = item; };
   page.on('download', onDownload);
   try {
@@ -150,11 +162,19 @@ async function downloadTransactionExport(page) {
     for (let poll = 0; poll < 180 && !file && Date.now() - started < (confirmed ? 45000 : 9000); poll++) {
       if (!confirmed && await dialog.count()) {
         const body = await dialog.innerText();
-        if (/\b(?:export|download|csv)\b/i.test(body) && !/\be-?mail\b/i.test(body)) {
+        if (!described) {
+          const words = s => (String(s || '').toLowerCase().match(/[a-z]+/g) || []).filter(w=>
+            /^(?:export|download|request|csv|as|report|transactions?|to|file|confirm|cancel|close|ok|save|generate|select|columns?|include|email|send|next|back|details?|summary|all|yes|continue|data|current|filtered|view|format|print|custom|date|range|selected|settings|options?|default|time|start|end)$/.test(w)).join(' ');
+          const labels = await dialog.getByRole('button').allTextContents();
+          console.log('[EposSource] Export dialog actions:', JSON.stringify(labels.slice(0,12).map(words)));
+          described = true;
+        }
+        if (/\b(?:export|download|csv)\b/i.test(body) && !await dialog.locator('input[type="email"]:visible').count() &&
+            !/(?:sent|delivered?|send) (?:to .*?email|(?:by|via) e-?mail)|email you (?:a|the) (?:link|report)/i.test(body)) {
           const csv = dialog.getByRole('radio', {name:/^csv(?: file)?$/i}).first();
           if (await csv.count() && !await csv.isChecked()) await csv.check({timeout:3000});
           const action = dialog.getByRole('button', {name:label}).or(dialog.getByRole('link', {name:label}))
-            .or(dialog.getByRole('button', {name:/^(?:generate (?:csv|report)|confirm (?:export|download)|yes,? (?:export|download))$/i})).and(page.locator(':visible')).last();
+            .or(dialog.getByRole('button', {name:/^(?:csv|confirm|save|continue|generate|yes|ok|generate (?:csv|report)|(?:confirm|request) (?:export|download)|yes,? (?:export|download))$/i})).and(page.locator(':visible')).last();
           if (await action.count() && await action.isEnabled()) { await action.click({timeout:4000}); confirmed = true; }
         }
       } else if (!confirmed) {
@@ -210,17 +230,21 @@ async function readAsOnePage(page, count, anchors, readRows) {
   if (native) await selector.selectOption({label:size});
   else await page.getByRole('listbox').last().getByRole('option', {name:size, exact:true}).click();
   const deadline = Date.now() + 12000;
+  let lastRange, lastCount;
   do {
     const label = (await footer.innerText()).replace(/,/g,'');
     const range = label.match(/\b(\d+)\s*[-–—]\s*(\d+)\s+(?:of|\/)\s*(\d+)/i);
+    lastRange = range?.[0];
     if (range && Number(range[1]) === 1 && Number(range[2]) === count && Number(range[3]) === count) {
       const rows = await readRows();
+      lastCount = rows.length;
       const byId = new Map(rows.filter(r => r.eposId).map(r => [r.eposId, r]));
       if (rows.length === count && byId.size === count && anchors.every(r =>
         byId.get(r.eposId)?.date === r.date && byId.get(r.eposId)?.amount === r.amount)) return rows;
     }
     await page.waitForTimeout(300);
   } while (Date.now() < deadline);
+  console.warn('[EposSource] Expanded page:', JSON.stringify({requested:size,expected:count,range:lastRange,readable:lastCount}));
   throw Error('Epos did not display the complete report at the selected page size. Partial sales were not saved.');
 }
 module.exports = {parseTransactionExport, downloadTransactionExport, readAsOnePage, observeReportCounts, observedCount, transactionPageCount, reportNavigation};

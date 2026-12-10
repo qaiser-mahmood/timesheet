@@ -736,6 +736,15 @@ test('report metadata supplies an independent count only for matching transactio
  page.emit('framenavigated',page);assert.equal(observedCount(page,anchors),null);
 });
 
+test('startup can resume a saved report during trading hours without starting login or reopening an offline episode',async()=>{
+ const w=worker({env:{EPOS_SESSION_BUCKET:'test',EPOS_SESSION_KEY:'test'},sessionStore:{load:async()=>({cookies:[],origins:[]})}});
+ let offline=[],hour=14;const calls=[];
+ w.context.getLocalTimeParts=()=>({hour});w.context.supabaseServerFetch=async()=>offline;
+ w.context.runSync=async(...args)=>calls.push(args);
+ await w.context.resumeSavedReport();offline=[{id:1}];await w.context.resumeSavedReport();
+ offline=[];hour=21;await w.context.resumeSavedReport();assert.deepEqual(calls,[[false,false]]);
+});
+
 test('a loading report header is not treated as an empty or failed day', {skip:process.env.EPOS_TEST_CHROMIUM !== '1'}, async t => {
  const {chromium}=require('../epos-sync-worker/node_modules/playwright');
  const browser=await chromium.launch();t.after(()=>browser.close());const page=await browser.newPage();
